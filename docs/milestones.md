@@ -34,7 +34,7 @@
 ## P0 修正 + M1.5 跨 NAT 可行性 — ✅ 代理侧完成(2026-11-14);两处操作者验证项待执行
 
 - **P0-1 身份持久化(G1)**:✅ 修复并过审。节点身份经 `%ProgramData%\Qingniao\identity\yggdrasil.key`(PEM/PrivateKeyPath,fail-closed、受限 ACL、原子写)持久化;双启动/看门狗重启身份逐字稳定(Live 3/3 headless 实测);审查(独立复验 243/243 + 修复波 dc56a5c)。**G1=PASS(进程级)/ BLOCKED_ENV(Windows 重启单项,操作者 runbook 见 README「身份与备份」)**
-- **P0-2/M1.5 跨 NAT 首连(G2)**:本机侧证据链完成——UDP 出站+STUN 映射 EIM(非对称,打洞友好)、v0.5.15 quic:// peering 双实例对照组 PASS(headless 免管理员)、路线裁定 R1(预约同时外拨)。**G2=BLOCKED_ENV**:跨 NAT 终判缺第二台真机,操作者 runbook = docs/runbooks/m1.5-two-site-connectivity.md(headless 免管理员,~10 分钟/侧)
+- **P0-2/M1.5 跨 NAT 首连(G2)**:**BLOCKED_ENV(2026-11-14 深度推进后)**——R1 原生探针映射路线证伪(探针映射随 socket 死亡,协议级发现);**R2 UDP 桥原型建成并本机端到端 PASS**(scripts/m15-kit/qbridge,双 ygg 双桥 quic:// Up RTT 1.87ms);真跨 NAT 打洞判定因 B 侧环境连续受阻未完成(桥静默死亡/热点回落/Array VPN 阻 UDP——全谱入册 docs/spikes/2026-11-14-m1.5-nat-feasibility.md §跨 NAT 回合实录),下次会话按其"收尾步骤"10 分钟补终判。**LAN 双真机 Peering(等级④)已 PASS**(同日,见六级矩阵)
 - **T3 安全审计**:8 项发现;最小修订落地(fdc2b68):AllowedPublicKeys 白名单配置化(空=裸网+启动 WARN)、MulticastEnabled 开关、键语义经真机 `-normaliseconf` 实证
 - **T4 M2 计划修订(G3)**:✅ PASS——12 项判级(4 Confirmed Bug/3 Confirmed Gap),计划全文修订(commit c309867);**修订不等于实施授权,M2 仍待用户批准**
 - **测试水位**:非 Live 217 → **249/249 绿零警告**;身份 Live 3/3;提交链 a442803→fdc2b68 全程本地未 push
