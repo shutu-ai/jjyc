@@ -3,3 +3,11 @@ obj/
 tools/
 *.user
 .vs/
+
+# m15-kit 尖刺运行产物(含公网映射的日志与 peer 文件;二进制自备原则同样适用)
+scripts/m15-kit/qbridge/*.log
+scripts/m15-kit/qbridge/*.out
+scripts/m15-kit/qbridge/*-peer.txt
+scripts/m15-kit/qbridge/publish/
+scripts/m15-kit/qbridge/la.conf
+scripts/m15-kit/qbridge/lb.conf
