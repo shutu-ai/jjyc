@@ -22,15 +22,24 @@
 - **证据**:T10 自检报告 + 2026-11-12 真机单机冒烟(overlay 地址与 `yggdrasilctl getSelf` 逐字一致)
 - **重要教训(R14→MFT-R1)**:GPU 编码器探测曾按错误假设(HardwareMFT 键)报假阴 Warn;M2 Spike 1 实证纠正——**注册表 ≠ API 真相,编码能力权威 = MFTEnumEx 无过滤硬件枚举**
 
-## M1 Mesh 底座 — ✅ 单机验收完成(2026-11-12);双机场景待验
+## M1 Mesh 底座 — ✅ 单机验收完成(2026-11-12);**双机及跨 NAT 未验(不构成全面通过)**
 
 - **验收标准(§11)**:VPN 侧三节点互 ping overlay 地址
+- **完成度六级矩阵(2026-11-14 基线核查,见 docs/reviews/2026-11-14-p0-baseline.md)**:①单机进程启动 ✅ ②单机 overlay getSelf ✅ ③两机互发现 ❌ ④两机真实 Peering ❌ ⑤跨 NAT 首连 ❌(M1.5/M3)⑥A→B→C 多跳 ❌——验收标准实际仅达成等级 1-2
 - **已验**:14 任务全绿(217/217 非 Live 零警告)、5/5 Live 测试(管理员)、单机冒烟、HEAD `4525baa` 推送
-- **待验**:双机/三节点互 ping(README runbook 已备,等第二台机器)
+- **待验**:双机/三节点互 ping、跨网场景(README runbook 已备,等第二台机器)
 - **偏差与决定(C1-C3,计划级 Critical,终审实证发现)**:yggdrasil v0.5.15 配置为 HJSON 非 YAML;admin 协议为 `{"request","arguments"}` 信封 + 多行 pretty 响应;yggdrasilctl 须 `tcp://` 前缀 endpoint——均已按真实二进制验证修复(commit `6cad018`)
 - **遗留债务(后续期折叠)**:并发停止的 late-Exited 窗口、T2-1/T7-2/T11-3/T13-2/T13-4/T14-2/T14-3/T14-6 各 Minor → 已折叠:M2 T1(日志+配置校验)、M2 T2(身份私钥持久化);mDNS 网卡变更重建 → M6;ReportWriter Detail → M0 工具随需
 
-## M2 串流 MVP(QUIC 版)— 🔶 进行中(计划待批准)
+## P0 修正 + M1.5 跨 NAT 可行性 — ✅ 代理侧完成(2026-11-14);两处操作者验证项待执行
+
+- **P0-1 身份持久化(G1)**:✅ 修复并过审。节点身份经 `%ProgramData%\Qingniao\identity\yggdrasil.key`(PEM/PrivateKeyPath,fail-closed、受限 ACL、原子写)持久化;双启动/看门狗重启身份逐字稳定(Live 3/3 headless 实测);审查(独立复验 243/243 + 修复波 dc56a5c)。**G1=PASS(进程级)/ BLOCKED_ENV(Windows 重启单项,操作者 runbook 见 README「身份与备份」)**
+- **P0-2/M1.5 跨 NAT 首连(G2)**:本机侧证据链完成——UDP 出站+STUN 映射 EIM(非对称,打洞友好)、v0.5.15 quic:// peering 双实例对照组 PASS(headless 免管理员)、路线裁定 R1(预约同时外拨)。**G2=BLOCKED_ENV**:跨 NAT 终判缺第二台真机,操作者 runbook = docs/runbooks/m1.5-two-site-connectivity.md(headless 免管理员,~10 分钟/侧)
+- **T3 安全审计**:8 项发现;最小修订落地(fdc2b68):AllowedPublicKeys 白名单配置化(空=裸网+启动 WARN)、MulticastEnabled 开关、键语义经真机 `-normaliseconf` 实证
+- **T4 M2 计划修订(G3)**:✅ PASS——12 项判级(4 Confirmed Bug/3 Confirmed Gap),计划全文修订(commit c309867);**修订不等于实施授权,M2 仍待用户批准**
+- **测试水位**:非 Live 217 → **249/249 绿零警告**;身份 Live 3/3;提交链 a442803→fdc2b68 全程本地未 push
+
+## M2 串流 MVP(QUIC 版)— 🔶 计划已修订待批准(未获实施授权)
 
 - **验收标准(§11)**:LAN 内可流畅操作,测得延迟数据
 - **尖刺已完成(2026-11-12)**:Spike 1 MFTEnumEx——本机 3 个 Intel 硬编确认,NV12→H264 硬编过滤命中 2,HEVC 类型过滤=0 而 H265 硬编存在(裁定 MFT-R1:无过滤枚举+激活后协商,类型过滤不可信);Spike 2 System.Net.Quic——Win11 开箱可用,4 路并发流回显校验通过,RTT 73µs(裁定 QUIC-R1 schannel 私钥须 PFX 重导入、QUIC-R2 ALPN 双处设置、QUIC-R3 服务端 TLS 走 ConnectionOptionsCallback)
