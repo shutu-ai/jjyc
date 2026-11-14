@@ -1,0 +1,12 @@
+2026/11/14 15:53:36 Build name: yggdrasil
+2026/11/14 15:53:36 Build version: 0.5.15
+2026/11/14 15:53:36 Your public key is 080210c89919322ed8e6a01f81e220d942a4b1b5adbd89eee8cb4a36bf893ef8
+2026/11/14 15:53:36 Your IPv6 address is 204:ffbd:e6ec:dcd9:ba24:e32b:fc0f:c3bb
+2026/11/14 15:53:36 Your IPv6 subnet is 304:ffbd:e6ec:dcd9::/64
+2026/11/14 15:53:36 TCP admin socket listening on 127.0.0.1:14202
+2026/11/14 15:53:36 TLS listener started on [fe80::f1f0:c6e6:2e87:fa17%WLAN]:53504
+2026/11/14 15:53:36 Connected inbound: 207:dff4:9f:32f8:4f69:8aa5:ee45:9bf3@[fe80::f1f0:c6e6:2e87:fa17%WLAN]:53505, source [fe80::f1f0:c6e6:2e87:fa17%WLAN]:53504
+2026/11/14 15:53:36 Connected outbound: 207:dff4:9f:32f8:4f69:8aa5:ee45:9bf3@127.0.0.1:14103, source [::]:61712
+2026/11/14 15:53:38 Connected outbound: 207:dff4:9f:32f8:4f69:8aa5:ee45:9bf3@[fe80::f1f0:c6e6:2e87:fa17%WLAN]:53500, source [fe80::f1f0:c6e6:2e87:fa17%WLAN]:53506
+2026/11/14 15:56:41 Connected outbound: 201:b19c:6ad6:1f68:dafb:628f:2c37:826@[fe80::f1f0:c6e6:2e87:fa17%WLAN]:57786, source [fe80::f1f0:c6e6:2e87:fa17%WLAN]:57788
+2026/11/14 15:56:51 Connected inbound: 201:b19c:6ad6:1f68:dafb:628f:2c37:826@[fe80::f1f0:c6e6:2e87:fa17%WLAN]:57793, source [fe80::f1f0:c6e6:2e87:fa17%WLAN]:53504

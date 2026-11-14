@@ -1,0 +1,10 @@
+MAPPING: 197.42.226.140:8467
+LOCAL:  0.0.0.0:64581
+PEER(Æô¶¯Ê±): 197.42.226.140:8467
+Unhandled exception. System.ObjectDisposedException: Cannot access a disposed object.
+Object name: 'System.Net.Sockets.Socket'.
+   at System.Net.Sockets.Socket.ReceiveFrom(Byte[] buffer, Int32 offset, Int32 size, SocketFlags socketFlags, EndPoint& remoteEP)
+   at System.Net.Sockets.Socket.ReceiveFrom(Byte[] buffer, Int32 size, SocketFlags socketFlags, EndPoint& remoteEP)
+   at System.Net.Sockets.UdpClient.Receive(IPEndPoint& remoteEP)
+   at Program.<>c__DisplayClass0_2.<<Main>$>b__8() in C:\dev-projects\Workshop\qingniao\scripts\m15-kit\qbridge\Program.cs:line 150
+   at System.Threading.Thread.StartCallback()
