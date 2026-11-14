@@ -16,6 +16,13 @@ public class ConfigStoreTests
         Assert.Contains("stun1.l.google.com:19302", c.StunServers);
         Assert.Contains("stun.cloudflare.com:3478", c.StunServers);
         Assert.Null(c.BandwidthEndpoint);
+        Assert.False(c.YggdrasilHeadless); // 默认关:现行行为(装 wintun,需管理员)不变
+        // P0-1:身份目录默认落 %ProgramData%\Qingniao\identity(不随 tools/ 清理消失)
+        Assert.Equal(
+            Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "Qingniao", "identity"),
+            c.IdentityDir);
         File.Delete(p);
     }
 
@@ -31,6 +38,8 @@ public class ConfigStoreTests
             VpnCidrs = ["10.66.0.0/24", "fd00::/64"],
             StunServers = ["stun.example.com:3478"],
             BandwidthEndpoint = "https://bw.example.com/report",
+            IdentityDir = @"D:\qng-data\identity",
+            YggdrasilHeadless = true,
         };
         ConfigStore.Save(original, p);
         var loaded = ConfigStore.Load(p);
@@ -40,6 +49,8 @@ public class ConfigStoreTests
         Assert.Equal(original.VpnCidrs, loaded.VpnCidrs);
         Assert.Equal(original.StunServers, loaded.StunServers);
         Assert.Equal(original.BandwidthEndpoint, loaded.BandwidthEndpoint);
+        Assert.Equal(original.IdentityDir, loaded.IdentityDir); // P0-1:身份目录须往返保留
+        Assert.Equal(original.YggdrasilHeadless, loaded.YggdrasilHeadless); // headless 旋钮须往返保留
         File.Delete(p);
     }
 

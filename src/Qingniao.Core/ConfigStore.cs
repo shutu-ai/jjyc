@@ -75,6 +75,8 @@ public static class ConfigStore
         VpnCidrs = dto.VpnCidrs ?? [.. Defaults.VpnCidrs],
         StunServers = dto.StunServers ?? [.. Defaults.StunServers],
         BandwidthEndpoint = dto.BandwidthEndpoint,
+        IdentityDir = dto.IdentityDir ?? Defaults.IdentityDir,
+        YggdrasilHeadless = dto.YggdrasilHeadless ?? Defaults.YggdrasilHeadless,
     };
 
     /// <summary>可变反序列化目标,避免直接反序列化到只读集合属性。</summary>
@@ -91,6 +93,10 @@ public static class ConfigStore
         public List<string>? StunServers { get; set; }
 
         public string? BandwidthEndpoint { get; set; }
+
+        public string? IdentityDir { get; set; }
+
+        public bool? YggdrasilHeadless { get; set; }
     }
 }
 

@@ -69,7 +69,12 @@ Console.CancelKeyPress += (_, e) =>
 };
 
 // ------------------------------------------------ 组装真实实现(R15 接口 + 生产实现)
-await using var host = new YggdrasilHost(config);
+// P0-1:节点长期身份持久化——密钥 PEM 落 identityDir(默认 %ProgramData%\Qingniao\identity),
+// 损坏时 fail-closed 拒绝启动(绝不自动重生成);conf 仅引用 PrivateKeyPath,不含密钥材料。
+var identity = new YggdrasilKeyFile(
+    config.IdentityDir,
+    new YggdrasilExportKeyFactory(config.YggdrasilExePath).GenerateAsync);
+await using var host = new YggdrasilHost(config, identity: identity);
 using var admin = new AdminSocketClient(port: config.AdminPort);
 var orchestrator = new LinkOrchestrator(admin);
 await using var advertiser = new MdnsAdvertiser(Environment.MachineName, config.MeshPort); // R2: nodeName = MachineName
@@ -96,6 +101,12 @@ try
 {
     await runtime.StartAsync(cts.Token);
 }
+catch (IdentityKeyException ex)
+{
+    // P0-1:身份不可用必须 fail-closed——非零退出、清晰指引,绝不自动重生成已有身份
+    Console.Error.WriteLine($"[qng] 身份密钥不可用,拒绝启动(绝不自动重生成): {ex.Message}");
+    return 1;
+}
 catch (Exception ex)
 {
     Console.Error.WriteLine($"[qng] 启动失败: {ex.Message}");
@@ -106,6 +117,11 @@ catch (Exception ex)
 
 if (host.SelfAddress is { } selfAddress) // M4:就绪即报本机 overlay 地址;缺失(理论上不发生)则跳过,不致命
     Console.WriteLine($"[qng] 本机地址: {selfAddress}");
+if (host.SelfKey is { } selfKey) // P0-1:身份就绪提示(只显示公钥前 16 位,密钥材料不进日志)
+{
+    var keyPrefix = selfKey[..Math.Min(16, selfKey.Length)];
+    Console.WriteLine($"[qng] 身份密钥: {identity.FilePath}(公钥 {keyPrefix}…)");
+}
 
 // ------------------------------------------------ 周期扫描循环:立即一轮,再按间隔循环(Ctrl+C 优雅停止)
 try

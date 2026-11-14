@@ -42,6 +42,8 @@ public sealed class YggdrasilHost : IYggdrasilHost, IAsyncDisposable
     private readonly RestartBackoff _backoff;
     private readonly int _startBudgetMs;
     private readonly int _pollIntervalMs;
+    private readonly IYggdrasilIdentity? _identity;
+    private readonly Func<string, string, CancellationToken, Task<string>> _offlinePublicKeyQuery;
 
     private Process? _process;
     private Task<string>? _stdoutDrain;
@@ -56,13 +58,30 @@ public sealed class YggdrasilHost : IYggdrasilHost, IAsyncDisposable
     private bool _stopping;
     private bool _disposed;
 
-    public YggdrasilHost(MeshConfig config, TimeProvider? time = null)
-        : this(config, time, startBudgetMs: 15_000, pollIntervalMs: 500)
+    public YggdrasilHost(MeshConfig config, TimeProvider? time = null, IYggdrasilIdentity? identity = null)
+        : this(config, time, startBudgetMs: 15_000, pollIntervalMs: 500, identity)
     {
     }
 
-    /// <summary>内部构造:测试可用更短的启动预算/轮询间隔。</summary>
+    /// <summary>内部构造:测试可用更短的启动预算/轮询间隔(身份语义同旧构造:null = 不启用持久化身份)。</summary>
     internal YggdrasilHost(MeshConfig config, TimeProvider? time, int startBudgetMs, int pollIntervalMs)
+        : this(config, time, startBudgetMs, pollIntervalMs, identity: null)
+    {
+    }
+
+    /// <summary>
+    /// 内部构造(全参):identity 非 null 启用持久化身份(P0-1)——conf 增补 PrivateKeyPath 行,
+    /// 启动前经离线 <c>-publickey</c> 锁定期望公钥,getSelf 后交叉校验(fail-closed)。
+    /// <paramref name="offlinePublicKeyQuery"/> 供测试注入离线查询假件(单元测试不得依赖 yggdrasil exe);
+    /// 默认 = <see cref="YggdrasilKeyFile.QueryPublicKeyHexAsync"/>。
+    /// </summary>
+    internal YggdrasilHost(
+        MeshConfig config,
+        TimeProvider? time,
+        int startBudgetMs,
+        int pollIntervalMs,
+        IYggdrasilIdentity? identity,
+        Func<string, string, CancellationToken, Task<string>>? offlinePublicKeyQuery = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(startBudgetMs);
@@ -72,6 +91,8 @@ public sealed class YggdrasilHost : IYggdrasilHost, IAsyncDisposable
         _backoff = new RestartBackoff(_time);
         _startBudgetMs = startBudgetMs;
         _pollIntervalMs = pollIntervalMs;
+        _identity = identity;
+        _offlinePublicKeyQuery = offlinePublicKeyQuery ?? YggdrasilKeyFile.QueryPublicKeyHexAsync;
         _lifetimeToken = _lifetimeCts.Token;
     }
 
@@ -208,13 +229,30 @@ public sealed class YggdrasilHost : IYggdrasilHost, IAsyncDisposable
 
     // ---------------------------------------------------------- 进程生命周期
 
-    /// <summary>启动子进程并轮询 admin 至就绪;预算耗尽抛 <see cref="InvalidOperationException"/>(含最后一次错误)。</summary>
+    /// <summary>
+    /// 启动子进程并轮询 admin 至就绪;预算耗尽抛 <see cref="InvalidOperationException"/>(含最后一次错误)。
+    /// identity 非 null 时(P0-1):先确保持久化身份密钥存在(fail-closed)→ conf 引用 PrivateKeyPath →
+    /// 启动前离线 <c>-publickey</c> 锁定期望公钥;getSelf 后归一比较,不一致抛
+    /// <see cref="InvalidOperationException"/> 且不设置 SelfAddress/SelfKey(由启动方统一杀子进程)。
+    /// </summary>
     private async Task<(int Pid, string Address, string Key)> StartChildAndAwaitAdminAsync(CancellationToken ct)
     {
         var exePath = Path.GetFullPath(_config.YggdrasilExePath);
         if (!File.Exists(exePath))
             throw new FileNotFoundException($"未找到 yggdrasil 可执行文件:{exePath}", exePath);
-        var confPath = WriteConfFile();
+
+        string? privateKeyPath = null;
+        string? expectedKey = null;
+        if (_identity is not null)
+        {
+            privateKeyPath = await _identity.GetOrCreateKeyAsync(ct); // 损坏/不可用在此 fail-closed
+        }
+        var confPath = WriteConfFile(privateKeyPath);
+        if (_identity is not null)
+        {
+            // 启动前离线锁定期望公钥(-publickey):路径/格式问题在子进程启动前即暴露
+            expectedKey = await _offlinePublicKeyQuery(exePath, confPath, ct);
+        }
 
         var pid = StartProcess(exePath, confPath);
 
@@ -228,15 +266,16 @@ public sealed class YggdrasilHost : IYggdrasilHost, IAsyncDisposable
             }
             ct.ThrowIfCancellationRequested();
 
+            (bool Ready, string Address, string Key, string? Error) poll;
             try
             {
                 using var client = CreateAdminClient();
                 var response = await client.SendAsync(AdminRequest.GetSelf(), ct);
                 var address = response.GetString("address");
                 var key = response.GetString("key");
-                if (response.Success && address is not null && key is not null)
-                    return (pid, address, key);
-                lastError = response.Error ?? "getSelf 响应缺少 address/key";
+                poll = response.Success && address is not null && key is not null
+                    ? (true, address, key, null)
+                    : (false, "", "", response.Error ?? "getSelf 响应缺少 address/key");
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -244,8 +283,25 @@ public sealed class YggdrasilHost : IYggdrasilHost, IAsyncDisposable
             }
             catch (Exception exception) // 连接被拒/超时/坏响应:记录并继续轮询
             {
-                lastError = exception.Message;
+                poll = (false, "", "", exception.Message);
             }
+
+            if (poll.Ready)
+            {
+                if (expectedKey is not null
+                    && YggdrasilKeyFile.NormalizeKeyHex(poll.Key) != expectedKey)
+                {
+                    // 身份漂移/未按 conf 加载:fail-closed——不在启动方设置自省属性,
+                    // 异常经 StartAsync/RestartCycleAsync 的失败路径清理子进程
+                    throw new InvalidOperationException(
+                        $"yggdrasil getSelf 公钥({YggdrasilKeyFile.NormalizeKeyHex(poll.Key)})" +
+                        $"与持久化身份期望公钥({expectedKey})不一致,拒绝设置节点自省属性(fail-closed)。" +
+                        "可能原因:身份密钥文件被替换,或 yggdrasil 未按 conf 加载 PrivateKeyPath;" +
+                        "请人工核对(见 README「身份与备份」)");
+                }
+                return (pid, poll.Address, poll.Key);
+            }
+            lastError = poll.Error;
 
             if (_time.GetTimestamp() >= deadline)
                 throw new InvalidOperationException(
@@ -458,13 +514,17 @@ public sealed class YggdrasilHost : IYggdrasilHost, IAsyncDisposable
     private AdminSocketClient CreateAdminClient() =>
         new(port: _config.AdminPort, timeoutMs: Math.Min(_pollIntervalMs, 2000));
 
-    private string WriteConfFile()
+    /// <summary>
+    /// 写配置文件到 exe 同目录(P0-1:配置本身不含密钥材料,仅引用 PrivateKeyPath,
+    /// 故维持现行位置;身份 PEM 在 identityDir,不随 tools/ 清理消失)。
+    /// </summary>
+    private string WriteConfFile(string? privateKeyPath)
     {
         var dir = Path.GetDirectoryName(Path.GetFullPath(_config.YggdrasilExePath));
         if (string.IsNullOrEmpty(dir))
             throw new InvalidOperationException($"无法确定 yggdrasil 可执行文件目录:{_config.YggdrasilExePath}");
         var confPath = Path.Combine(dir, ConfFileName);
-        File.WriteAllText(confPath, YggdrasilConfigWriter.Generate(_config));
+        File.WriteAllText(confPath, YggdrasilConfigWriter.Generate(_config, privateKeyPath));
         return confPath;
     }
 }

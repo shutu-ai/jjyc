@@ -30,4 +30,60 @@ public class YggdrasilConfigWriterTests
         Assert.DoesNotContain("13371", hjson);
         Assert.DoesNotContain("13372", hjson);
     }
+
+    // P0-1:提供 privateKeyPath 时三键齐发,PrivateKeyPath 行置于 AdminListen 之前
+    [Fact]
+    public void Generate_WithPrivateKeyPath_ContainsThreeKeys_PathBeforeAdminListen()
+    {
+        const string keyPath = @"C:\ProgramData\Qingniao\identity\yggdrasil.key";
+
+        var hjson = YggdrasilConfigWriter.Generate(new MeshConfig(), keyPath);
+
+        Assert.Contains($"PrivateKeyPath: {keyPath}", hjson);
+        Assert.Contains("AdminListen: tcp://127.0.0.1:13372", hjson);
+        Assert.Contains("Listen: [\n  tcp://0.0.0.0:13371\n]\n", hjson);
+        Assert.True(
+            hjson.IndexOf("PrivateKeyPath", StringComparison.Ordinal)
+            < hjson.IndexOf("AdminListen", StringComparison.Ordinal),
+            $"PrivateKeyPath 必须在 AdminListen 之前:{hjson}");
+    }
+
+    // P0-1:显式传 null 与不传(旧行为)输出逐字一致(向后兼容)
+    [Fact]
+    public void Generate_NullPrivateKeyPath_MatchesLegacyTwoKeyOutput()
+    {
+        var config = new MeshConfig { MeshPort = 23371, AdminPort = 23372 };
+        Assert.Equal(YggdrasilConfigWriter.Generate(config), YggdrasilConfigWriter.Generate(config, null));
+    }
+
+    // P0-1:提供即校验——空串/空白路径必须 ArgumentException,不得静默产出坏配置
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void Generate_InvalidPrivateKeyPath_ThrowsArgumentException(string privateKeyPath)
+    {
+        Assert.Throws<ArgumentException>(
+            () => YggdrasilConfigWriter.Generate(new MeshConfig(), privateKeyPath));
+    }
+
+    // 实证裁定:headless 旋钮 → 末尾追加 IfName: none 一行(拼串内无重复键,后者覆盖语义安全)
+    [Fact]
+    public void Generate_Headless_AppendsIfNameNoneLine()
+    {
+        var hjson = YggdrasilConfigWriter.Generate(new MeshConfig { YggdrasilHeadless = true });
+        Assert.EndsWith("IfName: none\n", hjson);
+        Assert.Contains("AdminListen: tcp://127.0.0.1:13372", hjson);
+        Assert.Contains("tcp://0.0.0.0:13371", hjson);
+    }
+
+    // headless + PrivateKeyPath 组合:四键齐发,IfName 仍在末尾
+    [Fact]
+    public void Generate_HeadlessWithPrivateKeyPath_CombinesAllKeys()
+    {
+        var hjson = YggdrasilConfigWriter.Generate(
+            new MeshConfig { YggdrasilHeadless = true },
+            @"C:\ProgramData\Qingniao\identity\yggdrasil.key");
+        Assert.StartsWith("PrivateKeyPath: C:\\ProgramData\\Qingniao\\identity\\yggdrasil.key\n", hjson);
+        Assert.EndsWith("IfName: none\n", hjson);
+    }
 }

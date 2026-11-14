@@ -106,6 +106,96 @@ public class YggdrasilHostTests
         }
     }
 
+    // P0-1:identity 启用 → conf 增补 PrivateKeyPath 行(仍写 exe 同目录,不含密钥材料);
+    // getSelf 公钥(0x 前缀 + 大写)经归一后与离线 -publickey 假件期望一致 → 启动成功
+    [Fact]
+    public async Task StartAsync_WithIdentity_WritesPrivateKeyPathConf_AcceptsMatchingKey()
+    {
+        var identityDir = Directory.CreateTempSubdirectory("qingniao-id-host-").FullName;
+        try
+        {
+            var identity = new YggdrasilKeyFile(identityDir, _ => Task.FromResult(MakeCanonicalPem()));
+            const string expectedKey = "aa11bb22cc33dd44ee55ff66aa11bb22cc33dd44ee55ff66aa11bb22cc33dd44";
+            using var fixture = new HostFixture(withAdminServer: true, selfKey: "0x" + expectedKey.ToUpperInvariant());
+            var host = fixture.CreateHost(
+                identity,
+                (_, _, _) => Task.FromResult(expectedKey.ToLowerInvariant()));
+
+            try
+            {
+                await host.StartAsync();
+
+                Assert.Equal("0x" + expectedKey.ToUpperInvariant(), host.SelfKey); // SelfKey 原样来自 getSelf
+                Assert.True(File.Exists(identity.FilePath), "身份密钥未落盘");
+                var conf = File.ReadAllText(fixture.ConfPath);
+                Assert.Contains($"PrivateKeyPath: {identity.FilePath}", conf);
+                Assert.DoesNotContain("-----BEGIN PRIVATE KEY-----", conf); // 配置本身无密钥材料
+            }
+            finally
+            {
+                await host.StopAsync();
+                await host.DisposeAsync();
+            }
+        }
+        finally
+        {
+            Directory.Delete(identityDir, recursive: true);
+        }
+    }
+
+    // P0-1:身份交叉校验失败(getSelf key 与离线期望不一致)→ InvalidOperationException,自省属性保持 null
+    [Fact]
+    public async Task StartAsync_WithIdentity_MismatchingSelfKey_FailsClosed()
+    {
+        var identityDir = Directory.CreateTempSubdirectory("qingniao-id-host-").FullName;
+        try
+        {
+            var identity = new YggdrasilKeyFile(identityDir, _ => Task.FromResult(MakeCanonicalPem()));
+            const string expectedKey = "aa11bb22cc33dd44ee55ff66aa11bb22cc33dd44ee55ff66aa11bb22cc33dd44";
+            using var fixture = new HostFixture(withAdminServer: true); // getSelf 返回默认 FakeKey(≠ 期望)
+            var host = fixture.CreateHost(identity, (_, _, _) => Task.FromResult(expectedKey));
+
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => host.StartAsync());
+
+            Assert.Contains("不一致", exception.Message);
+            Assert.Contains("fail-closed", exception.Message);
+            Assert.Null(host.SelfAddress);
+            Assert.Null(host.SelfKey);
+            Assert.Null(host.CurrentProcessId);
+            await host.DisposeAsync();
+        }
+        finally
+        {
+            Directory.Delete(identityDir, recursive: true);
+        }
+    }
+
+    // P0-1:离线 -publickey 查询失败 → 启动前 fail-closed,子进程根本不拉起
+    [Fact]
+    public async Task StartAsync_WithIdentity_OfflineProbeFails_NoChildStarted()
+    {
+        var identityDir = Directory.CreateTempSubdirectory("qingniao-id-host-").FullName;
+        try
+        {
+            var identity = new YggdrasilKeyFile(identityDir, _ => Task.FromResult(MakeCanonicalPem()));
+            using var fixture = new HostFixture(withAdminServer: true, childKind: ChildKind.LongLived);
+            var host = fixture.CreateHost(
+                identity,
+                (_, _, _) => throw new IdentityKeyException("离线 publickey 假件失败"));
+
+            var exception = await Assert.ThrowsAsync<IdentityKeyException>(() => host.StartAsync());
+
+            Assert.Equal("离线 publickey 假件失败", exception.Message);
+            Assert.Null(host.CurrentProcessId); // 探针在 StartProcess 之前 → 无子进程
+            await fixture.AssertNoLeakedChildAsync();
+            await host.DisposeAsync();
+        }
+        finally
+        {
+            Directory.Delete(identityDir, recursive: true);
+        }
+    }
+
     [Fact]
     public async Task StartAsync_ExeMissing_ThrowsFileNotFoundException()
     {
@@ -305,6 +395,14 @@ public class YggdrasilHostTests
         return new YggdrasilHost(new MeshConfig { YggdrasilExePath = exe });
     }
 
+    /// <summary>P0-1 测试用:构造规范形态 PKCS#8 Ed25519 PEM(16 字节模板 + 任意 32 字节 seed,非真实密钥)。</summary>
+    private static string MakeCanonicalPem()
+    {
+        byte[] prefix = [0x30, 0x2E, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+        byte[] der = [.. prefix, .. Enumerable.Repeat((byte)0xCD, 32)];
+        return "-----BEGIN PRIVATE KEY-----\n" + Convert.ToBase64String(der) + "\n-----END PRIVATE KEY-----\n";
+    }
+
     private static async Task<T> AwaitOrTimeout<T>(Task<T> task, TimeSpan timeout)
     {
         var completed = await Task.WhenAny(task, Task.Delay(timeout));
@@ -355,7 +453,8 @@ public class YggdrasilHostTests
         /// <param name="withAdminServer">
         /// true:应答固定 getSelf 成功;false:静默占位——端口被真实节点占用且永不响应的确定性替身(收请求、不回包)。
         /// </param>
-        public HostFixture(bool withAdminServer, ChildKind childKind = ChildKind.Exe)
+        /// <param name="selfKey">覆盖 getSelf 应答中的 key 字段(P0-1 身份交叉校验测试用)。</param>
+        public HostFixture(bool withAdminServer, ChildKind childKind = ChildKind.Exe, string? selfKey = null)
         {
             _dir = Directory.CreateTempSubdirectory("qingniao-host-test-").FullName;
             var exePath = childKind switch
@@ -373,7 +472,7 @@ public class YggdrasilHostTests
                       "status": "success",
                       "response": {
                         "address": "{{FakeAddress}}",
-                        "key": "{{FakeKey}}"
+                        "key": "{{selfKey ?? FakeKey}}"
                       }
                     }
                     """
@@ -388,6 +487,14 @@ public class YggdrasilHostTests
 
         public YggdrasilHost CreateHost(int startBudgetMs = 15000, int pollIntervalMs = 500) =>
             new(Config, null, startBudgetMs, pollIntervalMs); // 内部构造:测试可调短预算
+
+        /// <summary>P0-1:带持久化身份的宿主;离线 -publickey 查询可注入假件(单元测试不得依赖 yggdrasil exe)。</summary>
+        public YggdrasilHost CreateHost(
+            IYggdrasilIdentity identity,
+            Func<string, string, CancellationToken, Task<string>>? offlinePublicKeyQuery = null,
+            int startBudgetMs = 15000,
+            int pollIntervalMs = 500) =>
+            new(Config, null, startBudgetMs, pollIntervalMs, identity, offlinePublicKeyQuery);
 
         public void Dispose()
         {
