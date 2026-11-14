@@ -3,5 +3,7 @@
   "adminPort": 13372,
   "vpnCidrs": [],
   "yggdrasilExePath": "tools/yggdrasil/yggdrasil.exe",
-  "bandwidthEndpoint": null
+  "bandwidthEndpoint": null,
+  "identityDir": null,
+  "yggdrasilHeadless": false
 }

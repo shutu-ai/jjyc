@@ -64,7 +64,9 @@ dotnet run --project src/Qingniao.MeshDaemon -- --config configs/sample.json
   "adminPort": 13372,         // 本机 yggdrasil admin socket 端口
   "vpnCidrs": [],             // 要扫描的 VPN 网段,如 ["10.66.0.0/24"] 或对端 "/32"
   "yggdrasilExePath": "tools/yggdrasil/yggdrasil.exe",
-  "bandwidthEndpoint": null   // 自检测速端点(可选,未配置则自检用网卡链路速率)
+  "bandwidthEndpoint": null,  // 自检测速端点(可选,未配置则自检用网卡链路速率)
+  "identityDir": null,        // 节点身份目录(可选;null = %ProgramData%\\Qingniao\\identity)
+  "yggdrasilHeadless": false  // true = IfName: none(headless 路由,免 TUN 免管理员,仅测试/特殊部署)
 }
 ```
 
@@ -129,12 +131,59 @@ yggdrasil 原生的组播对等(multicast peering)也处于启用状态;mDNS 会
 引入端到端加密与邀请码凭证;若节点将暴露在公网入口,必须重新审视本节(收紧
 `AllowedPublicKeys` 或改为按接口监听)。
 
+## 身份与备份(P0-1)
+
+每台机器有一个长期 Yggdrasil 身份(决定本机 overlay 地址,对端凭它认识你)。**身份随仓库或
+`tools/` 清理而丢失会破坏互信,务必按下述方式备份。**
+
+- **密钥位置**:`%ProgramData%\Qingniao\identity\yggdrasil.key`(可用配置 `identityDir` 改指他处)。
+  内容为 PKCS#8 PEM(与 `yggdrasil -exportkey` 输出同格式);守护进程生成的 yggdrasil 配置
+  (`tools/yggdrasil/qingniao-ygg.conf`)**不含密钥**,只写 `PrivateKeyPath` 指向该文件。
+- **首启自动生成**:`-genconf` → `-exportkey` 两步全离线(免管理员);之后进程重启、看门狗重启、
+  Windows 重启全部复用同一身份。启动日志会打印 `[qng] 身份密钥: <路径>(公钥 <前16位>…)`。
+- **备份 = 复制密钥文件**(就这么简单):
+
+  ```powershell
+  Copy-Item "$env:ProgramData\Qingniao\identity\yggdrasil.key" D:\backup\yggdrasil.key
+  ```
+
+- **恢复 = 首启前放回原路径**:
+
+  ```powershell
+  New-Item -ItemType Directory -Force "$env:ProgramData\Qingniao\identity" | Out-Null
+  Copy-Item D:\backup\yggdrasil.key "$env:ProgramData\Qingniao\identity\yggdrasil.key"
+  ```
+
+- **PEM 互导**(`-exportkey`/`-address` 均离线可用,免管理员):
+
+  ```powershell
+  # 导出(备份互导格式;注意用 cmd 重定向避免 PowerShell 的 UTF-16 输出)
+  cmd /c "tools\yggdrasil\yggdrasil.exe -useconffile tools\yggdrasil\qingniao-ygg.conf -exportkey > backup.pem"
+  # 导入:把 backup.pem 存为 %ProgramData%\Qingniao\identity\yggdrasil.key(UTF-8 无 BOM)
+  # 验证某备份对应的节点地址(只读,不碰身份):
+  cmd /c "tools\yggdrasil\yggdrasil.exe -useconffile tools\yggdrasil\qingniao-ygg.conf -address"
+  ```
+
+- **损坏时的行为(fail-closed)**:密钥文件损坏、路径被占用或权限不可读时,守护进程**拒绝启动**
+  (退出码 1)并给出含路径与原因的错误,**绝不自动删除/重生成已有身份**——自动换新身份会造成
+  信任断裂(对端看到的节点地址突变)。人工恢复:从备份还原;确有把握接受新身份时,人工删除
+  密钥文件后下次首启重新生成(对端需重新认识你)。
+- **迁移既有身份**:机器上如有旧安装留下的 Yggdrasil 身份,先按上节 `-exportkey` 导出成 PEM,
+  放到密钥位置后再首启,不要覆盖已有身份文件。
+
+**Windows 重启身份保持验证 runbook**(单次,代理无法执行重启,标 `BLOCKED_ENV`;无法以进程重启替代):
+
+1. 启动守护进程,记录日志中 `[qng] 身份密钥:` 行(公钥前 16 位)与 `[qng] 本机地址:` 行;
+2. 正常重启 Windows;
+3. 再次启动守护进程,对照两行与第 1 步逐字一致 → 身份跨重启存活(验证通过);
+4. 若不一致:停止并保留现场,检查密钥文件是否仍存在/内容未变,按上文恢复流程处理。
+
 ## 项目结构
 
 ```
 src/
   Qingniao.Core/        MeshConfig 与配置持久化
-  Qingniao.Mesh/        yggdrasil 子进程托管、admin socket 客户端
+  Qingniao.Mesh/        yggdrasil 子进程托管、身份密钥存储、admin socket 客户端
   Qingniao.LinkManager/ mDNS 通告/发现、CIDR 扫描、peer 注入编排
   Qingniao.MeshDaemon/  守护进程组装(MeshRuntime + Program)
   Qingniao.SelfCheck/   环境自检 CLI(五项检查)
