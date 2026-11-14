@@ -1,7 +1,8 @@
 ﻿# M1.5 实验配置生成器(B/A 侧通用,免依赖:仅需 PowerShell 与 yggdrasil.exe)
 # 从 -genconf 全量模板做"原位替换"生成实验配置(同键重复后者覆盖,故禁止插行——已实证)。
 # 用法示例(B 侧):
-#   powershell -ExecutionPolicy Bypass -File make-conf.ps1 -Listen "quic://0.0.0.0:14001" -Peers "quic://<A映射IP:端口>?maxbackoff=5s" -AdminPort 14102 -Out b.conf
+#   powershell -ExecutionPolicy Bypass -File make-conf.ps1 -Listen "quic://0.0.0.0:14001" -Peers "quic://<A映射IP:端口>?maxbackoff=5s,quic://<备用地址>?maxbackoff=5s" -AdminPort 14102 -Out b.conf
+#   (多值用逗号写在同一个引号里;分开写多个引号参数亦可)
 param(
     [Parameter(Mandatory)][string[]]$Listen,
     [string[]]$Peers = @(),
@@ -10,6 +11,12 @@ param(
     [string]$YggdrasilExe = ""
 )
 $ErrorActionPreference = 'Stop'
+
+# powershell.exe -File 下 `-Peers "a","b"` 会被绑定成一个含逗号的字符串(实测踩坑:
+# 生成单行多 URI,yggdrasil 把 query 里的 maxbackoff 值解析成 "5s,quic://..." 而 panic)。
+# 统一按逗号拆回真数组,并去空白。
+$Listen = @($Listen | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$Peers = @($Peers | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
 if (-not $YggdrasilExe) {
     $candidates = @(
