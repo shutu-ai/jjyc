@@ -256,4 +256,20 @@ public class YggdrasilIdentityTests
         Assert.False(File.Exists(Path.Combine(dir, "yggdrasil.key")));
         Directory.Delete(dir, recursive: true);
     }
+
+    // 审查 Minor-5:目录已存在(默认继承 ACL 的既有目录)→ 幂等重挂不得阻拦,密钥照常落盘
+    [Fact]
+    public async Task ExistingDirectory_KeyStillPersists()
+    {
+        var dir = Directory.CreateTempSubdirectory("qingniao-id-test-").FullName; // 既有目录,未做任何 ACL 定制
+        var factory = new CountingFactory(MakePem());
+        var identity = new YggdrasilKeyFile(dir, factory.Func);
+
+        var result = await identity.GetOrCreateKeyAsync(CancellationToken.None);
+
+        Assert.Equal(Path.Combine(dir, "yggdrasil.key"), result);
+        Assert.Equal(1, factory.Calls);
+        Assert.Equal(MakePem(), File.ReadAllText(result));
+        Directory.Delete(dir, recursive: true);
+    }
 }

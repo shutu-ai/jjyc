@@ -71,9 +71,19 @@ Console.CancelKeyPress += (_, e) =>
 // ------------------------------------------------ 组装真实实现(R15 接口 + 生产实现)
 // P0-1:节点长期身份持久化——密钥 PEM 落 identityDir(默认 %ProgramData%\Qingniao\identity),
 // 损坏时 fail-closed 拒绝启动(绝不自动重生成);conf 仅引用 PrivateKeyPath,不含密钥材料。
-var identity = new YggdrasilKeyFile(
-    config.IdentityDir,
-    new YggdrasilExportKeyFactory(config.YggdrasilExePath).GenerateAsync);
+// 身份组件构造含参数校验(identityDir/exePath 空白):非法配置走干净退出口径,不得裸崩。
+YggdrasilKeyFile identity;
+try
+{
+    identity = new YggdrasilKeyFile(
+        config.IdentityDir,
+        new YggdrasilExportKeyFactory(config.YggdrasilExePath, tempDirectory: config.IdentityDir).GenerateAsync);
+}
+catch (ArgumentException ex)
+{
+    Console.Error.WriteLine($"[qng] 启动失败: {ex.Message}");
+    return 2; // 参数或配置非法(与配置加载同一口径)
+}
 await using var host = new YggdrasilHost(config, identity: identity);
 using var admin = new AdminSocketClient(port: config.AdminPort);
 var orchestrator = new LinkOrchestrator(admin);
@@ -90,6 +100,8 @@ host.Exited += (_, e) =>
     var line = $"[qng] yggdrasil 进程意外退出 (pid={e.ProcessId}),看门狗将按退避自动重启";
     if (!string.IsNullOrEmpty(e.StdoutTail))
         line += $";输出尾迹: {e.StdoutTail}";
+    if (host.LastRestartError is { } restartError) // P0-1:重启轮连续失败(身份/探针等)对操作者可见
+        line += $";最近一次重启失败: {restartError}";
     Console.Error.WriteLine(line);
 };
 

@@ -111,6 +111,13 @@ public sealed class YggdrasilHost : IYggdrasilHost, IAsyncDisposable
     /// </summary>
     public string? LastStdoutTail { get; private set; }
 
+    /// <summary>
+    /// 最近一次看门狗重启轮次的失败原因(重启成功或计划内停止时清空)。诊断外送用:
+    /// 子进程拉起之前的失败(身份密钥不可用、离线探针失败等)不产生 <see cref="Exited"/> 事件,
+    /// 守护进程须经既有日志通道打印本属性,操作者才能看到连续失败的原因。
+    /// </summary>
+    public string? LastRestartError { get; private set; }
+
     /// <summary>子进程意外退出时触发(计划内 Stop 不触发)。事件处理器内的异常会被隔离,不影响看门狗。</summary>
     public event EventHandler<HostExitedEventArgs>? Exited;
 
@@ -206,6 +213,7 @@ public sealed class YggdrasilHost : IYggdrasilHost, IAsyncDisposable
             CurrentProcessId = null;
             SelfAddress = null;
             SelfKey = null;
+            LastRestartError = null;
         }
 
         _lifetimeCts.Cancel(); // 打断可能仍在进行的启动/重启轮询
@@ -292,10 +300,12 @@ public sealed class YggdrasilHost : IYggdrasilHost, IAsyncDisposable
                     && YggdrasilKeyFile.NormalizeKeyHex(poll.Key) != expectedKey)
                 {
                     // 身份漂移/未按 conf 加载:fail-closed——不在启动方设置自省属性,
-                    // 异常经 StartAsync/RestartCycleAsync 的失败路径清理子进程
+                    // 异常经 StartAsync/RestartCycleAsync 的失败路径清理子进程(公钥只出示前 16 位)
+                    var actualPrefix = YggdrasilKeyFile.NormalizeKeyHex(poll.Key);
+                    var expectedPrefix = expectedKey[..Math.Min(16, expectedKey.Length)];
                     throw new InvalidOperationException(
-                        $"yggdrasil getSelf 公钥({YggdrasilKeyFile.NormalizeKeyHex(poll.Key)})" +
-                        $"与持久化身份期望公钥({expectedKey})不一致,拒绝设置节点自省属性(fail-closed)。" +
+                        $"yggdrasil getSelf 公钥前缀({actualPrefix[..Math.Min(16, actualPrefix.Length)]}…)" +
+                        $"与持久化身份期望公钥前缀({expectedPrefix}…)不一致,拒绝设置节点自省属性(fail-closed)。" +
                         "可能原因:身份密钥文件被替换,或 yggdrasil 未按 conf 加载 PrivateKeyPath;" +
                         "请人工核对(见 README「身份与备份」)");
                 }
@@ -410,7 +420,11 @@ public sealed class YggdrasilHost : IYggdrasilHost, IAsyncDisposable
             _ => _ = RestartCycleAsync(), null, delay, Timeout.InfiniteTimeSpan);
     }
 
-    /// <summary>重启一轮:拉起子进程 + 等待 admin 就绪。失败时确保子进程死亡,由其 Exited 事件排入下一轮退避。</summary>
+    /// <summary>
+    /// 重启一轮:拉起子进程 + 等待 admin 就绪。失败时确保子进程死亡,由其 Exited 事件排入下一轮退避;
+    /// 若本轮根本没拉起子进程(失败发生在身份密钥/离线探针/conf 写入阶段)则没有 Exited 可依赖,
+    /// 此处自行续链维持退避重试——否则看门狗永久停摆,密钥修复后也无法自动恢复。
+    /// </summary>
     private async Task RestartCycleAsync()
     {
         lock (_gate)
@@ -428,13 +442,26 @@ public sealed class YggdrasilHost : IYggdrasilHost, IAsyncDisposable
                 if (_stopping || CurrentProcessId != pid) return; // 期间被停止或进程已再死:Exited 链路已接管
                 SelfAddress = address;
                 SelfKey = key;
+                LastRestartError = null; // 本轮成功:清除上一轮失败痕迹
                 ArmStabilityTimerLocked();
             }
         }
-        catch
+        catch (Exception exception)
         {
-            // 重启失败(admin 不就绪/启动失败):杀掉残留子进程 → 其 Exited 事件排入下一轮退避,错误不冒泡
+            // 先判定子进程是否已登记(此后 Kill 会触发 Exited 链路自行续链;未登记才需要本处续链)
+            bool childWasRegistered;
+            lock (_gate)
+            {
+                LastRestartError = exception.Message; // 外送:守护进程经既有日志通道打印(不引入新事件面)
+                childWasRegistered = _process is not null;
+            }
             await KillCurrentChildAsync();
+
+            lock (_gate)
+            {
+                if (!childWasRegistered && _started && !_stopping && !_disposed)
+                    ScheduleRestartLocked();
+            }
         }
     }
 

@@ -196,6 +196,56 @@ public class YggdrasilHostTests
         }
     }
 
+    // P0-1(审查 Important-1):重启轮次中身份探针失败(本轮从未拉起子进程,无 Exited 续链)→
+    // 看门狗必须自行续链持续退避重试(密钥修复后自动恢复),且失败原因落到 LastRestartError
+    [Fact]
+    public async Task RestartCycle_IdentityProbeFails_WatchdogKeepsRetrying()
+    {
+        var identityDir = Directory.CreateTempSubdirectory("qingniao-id-host-").FullName;
+        try
+        {
+            var identity = new YggdrasilKeyFile(identityDir, _ => Task.FromResult(MakeCanonicalPem()));
+            using var fixture = new HostFixture(withAdminServer: true, childKind: ChildKind.LongLived);
+            var probeCalls = 0;
+            var host = fixture.CreateHost(identity, (_, _, _) =>
+            {
+                var call = Interlocked.Increment(ref probeCalls);
+                return call == 1
+                    ? Task.FromResult(FakeKey) // 初始启动:与 getSelf 假应答一致 → 成功
+                    : throw new IdentityKeyException("离线探针在重启轮次失败");
+            });
+
+            try
+            {
+                await host.StartAsync();
+                Assert.Equal(FakeKey, host.SelfKey);
+
+                Process.GetProcessById(host.CurrentProcessId!.Value).Kill(entireProcessTree: true);
+
+                // 失败轮次发生在 StartProcess 之前:修复前此处永久停摆;修复后探针调用持续增长(≥4 次)
+                var deadline = DateTime.UtcNow.AddSeconds(30);
+                while (probeCalls < 4)
+                {
+                    if (DateTime.UtcNow > deadline)
+                        throw new TimeoutException($"看门狗疑似停摆:探针仅被调用 {probeCalls} 次");
+                    await Task.Delay(200);
+                }
+
+                Assert.NotNull(host.LastRestartError);
+                Assert.Contains("离线探针在重启轮次失败", host.LastRestartError);
+            }
+            finally
+            {
+                await host.StopAsync();
+                await host.DisposeAsync();
+            }
+        }
+        finally
+        {
+            Directory.Delete(identityDir, recursive: true);
+        }
+    }
+
     [Fact]
     public async Task StartAsync_ExeMissing_ThrowsFileNotFoundException()
     {

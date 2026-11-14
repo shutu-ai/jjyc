@@ -26,7 +26,9 @@ public class YggdrasilIdentityLiveTests
     private static (YggdrasilHost Host, YggdrasilKeyFile Identity) CreateHeadlessHost(
         string identityDir, string exe, int meshPort, int adminPort)
     {
-        var identity = new YggdrasilKeyFile(identityDir, new YggdrasilExportKeyFactory(exe).GenerateAsync);
+        // Minor-3:参考 conf 落身份目录(ACL 受限),防崩溃遗留私钥于公共 %TEMP%
+        var identity = new YggdrasilKeyFile(
+            identityDir, new YggdrasilExportKeyFactory(exe, tempDirectory: identityDir).GenerateAsync);
         var config = new MeshConfig
         {
             YggdrasilExePath = exe,

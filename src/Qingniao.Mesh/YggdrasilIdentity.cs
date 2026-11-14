@@ -83,6 +83,7 @@ public sealed class YggdrasilKeyFile : IYggdrasilIdentity
     {
         ct.ThrowIfCancellationRequested(); // 取消点 1:任何文件副作用发生之前
         EnsureIdentityDirectory();
+        SweepStaleTempFiles();
 
         if (IoFile.Exists(FilePath))
         {
@@ -115,6 +116,14 @@ public sealed class YggdrasilKeyFile : IYggdrasilIdentity
             TryDeleteFile(tempPath);
             ReadValidatedKey();
             return FilePath;
+        }
+        catch (UnauthorizedAccessException exception)
+        {
+            // 权限/只读/防病毒锁定等落盘拒绝:清晰报错不吞
+            TryDeleteFile(tempPath);
+            throw new IdentityKeyException(
+                $"身份密钥落盘被拒绝:{FilePath}({exception.Message})。" +
+                "检查权限/只读属性/防病毒锁定后人工恢复;方法见 README「身份与备份」。", exception);
         }
         catch (IOException exception)
         {
@@ -206,16 +215,34 @@ public sealed class YggdrasilKeyFile : IYggdrasilIdentity
 
     // -------------------------------------------------------------- 写与 ACL
 
-    /// <summary>确保身份目录存在;缺失则按受限 ACL 创建(SYSTEM/Administrators/当前用户,禁用继承)。</summary>
+    /// <summary>
+    /// 确保身份目录存在;缺失则按受限 ACL 创建(SYSTEM/Administrators/当前用户,禁用继承)。
+    /// 已存在时幂等重挂同一受限 ACL(防早期版本以继承 ACL 建目录);重挂失败降级为忽略并继续——
+    /// 密钥文件自身的 ACL 已保护内容,不得因目录 ACL 失败 fail-closed 拒启。
+    /// 取舍:操作者对目录的定制 ACL 可能被重挂覆盖;如需彻底定制,先停守护进程再调整目录。
+    /// </summary>
     private void EnsureIdentityDirectory()
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("节点身份 ACL 仅支持 Windows(项目硬约束:Windows-only)。");
-        if (IoDirectory.Exists(_directory))
-            return;
 
         var security = new DirectorySecurity();
         ApplyFullControlAcl(security, isDirectory: true);
+
+        if (IoDirectory.Exists(_directory))
+        {
+            try
+            {
+                new DirectoryInfo(_directory).SetAccessControl(security); // 幂等重挂
+            }
+            catch (Exception exception) when (
+                exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                // 降级忽略(见 XML 文档取舍):目录 ACL 挂不上不阻启动
+            }
+            return;
+        }
+
         try
         {
             // 并发首启安全:目录已存在时按 CreateDirectory 语义幂等返回
@@ -224,10 +251,41 @@ public sealed class YggdrasilKeyFile : IYggdrasilIdentity
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             if (IoDirectory.Exists(_directory))
-                return; // 被并发抢先创建:直接使用既有目录
+                return; // 被并发抢先创建:直接使用既有目录(ACL 由抢先者应用)
             throw new IdentityKeyException(
                 $"身份目录创建失败:{_directory}({exception.Message})。" +
                 "检查权限后人工创建;方法见 README「身份与备份」。", exception);
+        }
+    }
+
+    /// <summary>
+    /// 清扫超龄(≥1 小时)遗留的密钥临时文件(崩溃残留)。只动明显遗留,不碰并发在写的临时文件;
+    /// 尽力而为:枚举/删除失败不影响主路径。
+    /// </summary>
+    private void SweepStaleTempFiles()
+    {
+        string[] paths;
+        try
+        {
+            paths = IoDirectory.GetFiles(_directory, $"{KeyFileName}.*.tmp");
+        }
+        catch (Exception exception) when (
+            exception is IOException or UnauthorizedAccessException or System.IO.DirectoryNotFoundException)
+        {
+            return; // 目录此刻不可枚举:无清扫也无害
+        }
+
+        foreach (var path in paths)
+        {
+            try
+            {
+                if (IoFile.GetLastWriteTimeUtc(path) < DateTime.UtcNow - TimeSpan.FromHours(1))
+                    TryDeleteFile(path);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // 单个文件清扫失败不影响主路径
+            }
         }
     }
 
@@ -398,17 +456,26 @@ public sealed class YggdrasilKeyFile : IYggdrasilIdentity
 public sealed class YggdrasilExportKeyFactory
 {
     private readonly string _exePath;
+    private readonly string? _tempDirectory;
 
-    public YggdrasilExportKeyFactory(string exePath)
+    /// <param name="exePath">yggdrasil 可执行文件路径。</param>
+    /// <param name="tempDirectory">
+    /// 参考 conf 的落盘目录;默认 %TEMP%。生产调用方应传身份目录(identityDir):
+    /// 参考 conf 含随机生成的私钥,崩溃遗留时落在 ACL 受限的身份目录比公共 %TEMP% 更安全
+    /// (该目录在工厂被调用前已由 <see cref="YggdrasilKeyFile.GetOrCreateKeyAsync"/> 确保存在)。
+    /// </param>
+    public YggdrasilExportKeyFactory(string exePath, string? tempDirectory = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(exePath);
         _exePath = exePath;
+        _tempDirectory = string.IsNullOrWhiteSpace(tempDirectory) ? null : tempDirectory;
     }
 
     public async Task<string> GenerateAsync(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        var tempConf = Path.Combine(Path.GetTempPath(), $"qingniao-genconf-{Guid.NewGuid():N}.conf");
+        var tempConf = Path.Combine(
+            _tempDirectory ?? Path.GetTempPath(), $"qingniao-genconf-{Guid.NewGuid():N}.conf");
         try
         {
             var referenceConf = await YggdrasilKeyFile.RunOfflineAsync(_exePath, ["-genconf"], ct);
