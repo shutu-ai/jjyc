@@ -25,7 +25,7 @@
 ## M1 Mesh 底座 — ✅ 单机验收完成(2026-11-12);**双机及跨 NAT 未验(不构成全面通过)**
 
 - **验收标准(§11)**:VPN 侧三节点互 ping overlay 地址
-- **完成度六级矩阵(2026-11-14 基线核查,见 docs/reviews/2026-11-14-p0-baseline.md)**:①单机进程启动 ✅ ②单机 overlay getSelf ✅ ③两机互发现 ❌ ④两机真实 Peering ❌ ⑤跨 NAT 首连 ❌(M1.5/M3)⑥A→B→C 多跳 ❌——验收标准实际仅达成等级 1-2
+- **完成度六级矩阵(2026-11-14 基线核查 + 同日 LAN 双真机验证,见 docs/reviews/2026-11-14-p0-baseline.md)**:①单机进程启动 ✅ ②单机 overlay getSelf ✅ ③两机互发现(mDNS)❌(需 B 装 .NET 10)④**两机真实 Peering ✅(LAN 双真机 quic:// 双向 Up,2026-11-14)** ⑤跨 NAT 首连 ❌(M1.5/M3;预警:B 侧公网 UDP 出站被阻)⑥A→B→C 多跳 ❌——验收标准(三节点互 ping)仍需 B 侧 .NET 与跨网场景
 - **已验**:14 任务全绿(217/217 非 Live 零警告)、5/5 Live 测试(管理员)、单机冒烟、HEAD `4525baa` 推送
 - **待验**:双机/三节点互 ping、跨网场景(README runbook 已备,等第二台机器)
 - **偏差与决定(C1-C3,计划级 Critical,终审实证发现)**:yggdrasil v0.5.15 配置为 HJSON 非 YAML;admin 协议为 `{"request","arguments"}` 信封 + 多行 pretty 响应;yggdrasilctl 须 `tcp://` 前缀 endpoint——均已按真实二进制验证修复(commit `6cad018`)
