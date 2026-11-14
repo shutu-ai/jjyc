@@ -108,6 +108,12 @@ host.Exited += (_, e) =>
 Console.WriteLine(
     $"[qng] 启动:mesh={config.MeshPort} admin={config.AdminPort} " +
     $"配置={configPath} 扫描间隔={scanIntervalSeconds}s 节点名={Environment.MachineName}");
+if (config.AllowedPublicKeys.Count == 0) // T3 安全审计 S1:裸网模式必须对操作者显式可见
+{
+    Console.Error.WriteLine(
+        "[qng] WARN: AllowedPublicKeys 为空——任何可路由到本机 mesh 端口的主机都可与本节点对等(裸网模式)。"
+        + "生产部署请在配置中设置 allowedPublicKeys 白名单。");
+}
 
 try
 {

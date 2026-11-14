@@ -40,6 +40,8 @@ public class ConfigStoreTests
             BandwidthEndpoint = "https://bw.example.com/report",
             IdentityDir = @"D:\qng-data\identity",
             YggdrasilHeadless = true,
+            AllowedPublicKeys = ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+            MulticastEnabled = false,
         };
         ConfigStore.Save(original, p);
         var loaded = ConfigStore.Load(p);
@@ -51,6 +53,8 @@ public class ConfigStoreTests
         Assert.Equal(original.BandwidthEndpoint, loaded.BandwidthEndpoint);
         Assert.Equal(original.IdentityDir, loaded.IdentityDir); // P0-1:身份目录须往返保留
         Assert.Equal(original.YggdrasilHeadless, loaded.YggdrasilHeadless); // headless 旋钮须往返保留
+        Assert.Equal(original.AllowedPublicKeys, loaded.AllowedPublicKeys); // T3 S1:白名单须往返保留
+        Assert.False(loaded.MulticastEnabled); // T3 S2:组播开关须往返保留(false 显式写回)
         File.Delete(p);
     }
 

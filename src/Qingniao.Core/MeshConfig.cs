@@ -30,4 +30,18 @@ public sealed record MeshConfig
     /// admin socket/getSelf 可用)。默认 false = 现行行为(安装 wintun 虚拟网卡,需管理员)。
     /// </summary>
     public bool YggdrasilHeadless { get; init; }
+
+    /// <summary>
+    /// 允许与本节点 peering 的对端公钥白名单(T3 安全审计 S1)。空(默认)= 不发射该键,
+    /// 走 yggdrasil 默认 = 任何可路由主机均可对等(守护进程启动时 WARN 提示裸网模式);
+    /// 非空时写入 <c>AllowedPublicKeys</c>,仅白名单内节点可建立入站 peering。
+    /// </summary>
+    public IReadOnlyList<string> AllowedPublicKeys { get; init; } = [];
+
+    /// <summary>
+    /// 组播发现开关(T3 安全审计 S2)。true(默认)= 不发射该键,走 yggdrasil 默认
+    /// (link-local 自动发现,M1 语义);false 时写入 <c>MulticastInterfaces: []</c>
+    /// (已实证禁用组播;注意 <c>YggdrasilHeadless</c> 的 IfName:none 不影响组播)。
+    /// </summary>
+    public bool MulticastEnabled { get; init; } = true;
 }

@@ -86,4 +86,70 @@ public class YggdrasilConfigWriterTests
         Assert.StartsWith("PrivateKeyPath: C:\\ProgramData\\Qingniao\\identity\\yggdrasil.key\n", hjson);
         Assert.EndsWith("IfName: none\n", hjson);
     }
+
+    // T3 安全审计 S1:AllowedPublicKeys 非空 → 发射 JSON 数组行(白名单 peering)
+    [Fact]
+    public void Generate_AllowedPublicKeys_EmittedAsJsonArray()
+    {
+        var hjson = YggdrasilConfigWriter.Generate(new MeshConfig
+        {
+            AllowedPublicKeys = ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+        });
+        Assert.Contains(
+            "AllowedPublicKeys: [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", " +
+            "\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]", hjson);
+        Assert.Contains("AdminListen: tcp://127.0.0.1:13372", hjson);
+        Assert.Contains("tcp://0.0.0.0:13371", hjson);
+    }
+
+    // T3 S1:默认空 → 不发射该键(走 yggdrasil 默认 = 不限制),守护进程另行 WARN
+    [Fact]
+    public void Generate_AllowedPublicKeysEmpty_NotEmitted()
+    {
+        var hjson = YggdrasilConfigWriter.Generate(new MeshConfig());
+        Assert.DoesNotContain("AllowedPublicKeys", hjson);
+    }
+
+    // T3 S2:MulticastEnabled=false → 发射 MulticastInterfaces: [](实证禁用组播发现)
+    [Fact]
+    public void Generate_MulticastDisabled_EmitsEmptyArray()
+    {
+        var hjson = YggdrasilConfigWriter.Generate(new MeshConfig { MulticastEnabled = false });
+        Assert.Contains("MulticastInterfaces: []", hjson);
+    }
+
+    // T3 S2:默认 true → 不发射该键(走 yggdrasil 默认组播行为,M1 语义不变)
+    [Fact]
+    public void Generate_MulticastEnabledByDefault_NotEmitted()
+    {
+        var hjson = YggdrasilConfigWriter.Generate(new MeshConfig());
+        Assert.DoesNotContain("MulticastInterfaces", hjson);
+    }
+
+    // T3 S1:空白键值必须 ArgumentException,不得静默产出坏配置
+    [Fact]
+    public void Generate_AllowedPublicKeysBlankEntry_Throws()
+    {
+        Assert.Throws<ArgumentException>(
+            () => YggdrasilConfigWriter.Generate(new MeshConfig { AllowedPublicKeys = ["  "] }));
+    }
+
+    // 全组合:身份路径 + 白名单 + 禁组播 + headless,五键齐发互不干扰
+    [Fact]
+    public void Generate_AllOptionsCombined_EmitsAllKeys()
+    {
+        var hjson = YggdrasilConfigWriter.Generate(
+            new MeshConfig
+            {
+                YggdrasilHeadless = true,
+                MulticastEnabled = false,
+                AllowedPublicKeys = ["cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"],
+            },
+            @"C:\id\yggdrasil.key");
+        Assert.Contains("PrivateKeyPath: C:\\id\\yggdrasil.key", hjson);
+        Assert.Contains("AllowedPublicKeys: [\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"]", hjson);
+        Assert.Contains("MulticastInterfaces: []", hjson);
+        Assert.Contains("IfName: none\n", hjson);
+        Assert.Contains("AdminListen: tcp://127.0.0.1:13372", hjson);
+    }
 }

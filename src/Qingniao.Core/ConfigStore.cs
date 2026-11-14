@@ -77,6 +77,8 @@ public static class ConfigStore
         BandwidthEndpoint = dto.BandwidthEndpoint,
         IdentityDir = dto.IdentityDir ?? Defaults.IdentityDir,
         YggdrasilHeadless = dto.YggdrasilHeadless ?? Defaults.YggdrasilHeadless,
+        AllowedPublicKeys = dto.AllowedPublicKeys ?? [.. Defaults.AllowedPublicKeys],
+        MulticastEnabled = dto.MulticastEnabled ?? Defaults.MulticastEnabled,
     };
 
     /// <summary>可变反序列化目标,避免直接反序列化到只读集合属性。</summary>
@@ -97,6 +99,10 @@ public static class ConfigStore
         public string? IdentityDir { get; set; }
 
         public bool? YggdrasilHeadless { get; set; }
+
+        public List<string>? AllowedPublicKeys { get; set; }
+
+        public bool? MulticastEnabled { get; set; }
     }
 }
 

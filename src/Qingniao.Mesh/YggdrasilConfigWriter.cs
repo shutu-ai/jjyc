@@ -24,6 +24,20 @@ public static class YggdrasilConfigWriter
             // IfName: none = headless 路由模式(免 TUN 免管理员)
             generated += "IfName: none\n";
         }
+        if (config.AllowedPublicKeys is { Count: > 0 })
+        {
+            // T3 安全审计 S1:白名单 peering(键名/格式经 -normaliseconf 实证,引号内 64-hex 被正确保留)
+            foreach (var key in config.AllowedPublicKeys)
+                ArgumentException.ThrowIfNullOrWhiteSpace(key, nameof(config.AllowedPublicKeys));
+            var keys = string.Join(", ", config.AllowedPublicKeys.Select(k => $"\"{k}\""));
+            generated += $"AllowedPublicKeys: [{keys}]\n";
+        }
+        if (!config.MulticastEnabled)
+        {
+            // T3 安全审计 S2:禁组播 = MulticastInterfaces 空数组(实证 normalize 保留该值);
+            // IfName:none 不禁组播,故两键独立
+            generated += "MulticastInterfaces: []\n";
+        }
         if (privateKeyPath is null)
             return generated;
 

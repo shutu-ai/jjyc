@@ -16,12 +16,20 @@
 | S7 | 测试资产纪律 | — | 临时端口/进程/凭据/日志残留 | T2 脚手架与 runbook 每步附清理与撤销说明;本任务全部实验在临时目录,零仓库污染 |
 | S8 | 远控授权与 mesh 可达解耦 | 设计 §9:信任码/入网码严格分离 | mesh 可达 ≠ 远控授权 | M2 T7 信任决策(TrustList+TOFU prompt)与 M3 信任码体系按此边界设计;本审计确认无提前耦合 |
 
-## 最小代码修订清单(待 T1 实现者落库后执行,TDD)
+## 最小代码修订清单(T3 交付,已落地)
 
-1. `MeshConfig`:`IReadOnlyList<string> AllowedPublicKeys`(默认空)、`bool MulticastEnabled`(默认 true)
-2. `YggdrasilConfigWriter`:AllowedPublicKeys 非空 → `AllowedPublicKeys: ["…"]`;MulticastEnabled=false → `MulticastInterfaces: []`(键名与语义先经真实二进制 `-normaliseconf` 实证);两者默认时不写键
-3. 守护进程启动:AllowedPublicKeys 空时打印显著 WARN(裸网模式提示 + 生产建议),复用 T1 后的输出机制
-4. 测试:writer 发射矩阵(写/不写 × 两键)+ WARN 行为;`-normaliseconf` 实证记录进本文件附录
+1. `MeshConfig`:`IReadOnlyList<string> AllowedPublicKeys`(默认空)、`bool MulticastEnabled`(默认 true)✅
+2. `YggdrasilConfigWriter`:AllowedPublicKeys 非空 → `AllowedPublicKeys: ["…"]`;MulticastEnabled=false → `MulticastInterfaces: []`;两者默认时不写键 ✅
+3. 守护进程启动:AllowedPublicKeys 空时 Console.Error 打印显著 WARN(裸网模式提示 + 生产建议)✅
+4. 测试:writer 发射矩阵 6 用例 + ConfigStore 往返断言 ✅(全量非 Live 249/249 绿零警告)
+
+### `-normaliseconf` 实证附录(2026-11-14,真实 v0.5.15)
+
+对 writer 风格的最小配置(AdminListen + AllowedPublicKeys[1 键] + Listen + MulticastInterfaces: [] + IfName: none)normalize:三键**全部原值保留**(数组含键值、空数组、none)。同时实证:
+
+- `MulticastInterfaces: []` = 禁用组播发现(空数组语义;对照 normalize 默认输出含 regex 块)
+- `AllowedPublicKeys` 为解析层真实键,引号 64-hex 字符串被接受
+- 陷阱记录:genconf 全量模板同键重复**后者覆盖**——程序生成最小配置无此问题;手工编辑模板时必须原位替换
 
 ## 任务红线复核
 

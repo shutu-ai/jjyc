@@ -5,5 +5,7 @@
   "yggdrasilExePath": "tools/yggdrasil/yggdrasil.exe",
   "bandwidthEndpoint": null,
   "identityDir": null,
-  "yggdrasilHeadless": false
+  "yggdrasilHeadless": false,
+  "allowedPublicKeys": [],
+  "multicastEnabled": true
 }
