@@ -35,7 +35,9 @@ public class ConfigStoreTests
             MeshPort = 20000,
             AdminPort = 20001,
             YggdrasilExePath = "custom/yggdrasil.exe",
-            VpnCidrs = ["10.66.0.0/24", "fd00::/64"],
+            // T1 起 Load 会过 MeshConfig.Validate:VpnCidrs 须 IPv4 a.b.c.d/nn 形式
+            // (消费方 CidrRange.EnumerateHosts 本就仅支持 IPv4,IPv6 值不可用),样本改为全 IPv4。
+            VpnCidrs = ["10.66.0.0/24", "172.16.5.0/24"],
             StunServers = ["stun.example.com:3478"],
             BandwidthEndpoint = "https://bw.example.com/report",
             IdentityDir = @"D:\qng-data\identity",

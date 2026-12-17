@@ -4,7 +4,9 @@ namespace Qingniao.Core;
 
 /// <summary>
 /// Mesh 配置的持久化加载与保存。文件缺失时 <see cref="LoadOrDefault"/> 回落默认值;
-/// 文件缺失(<see cref="Load"/>)或 JSON 非法时抛 <see cref="ConfigException"/>,消息含路径。
+/// 文件缺失(<see cref="Load"/>)或 JSON 非法时抛 <see cref="ConfigException"/>,消息含路径;
+/// JSON 合法但内容未过 <see cref="MeshConfig.Validate"/> 时抛 <see cref="InvalidConfigException"/>,
+/// 消息含路径与全部错误行。
 /// </summary>
 public static class ConfigStore
 {
@@ -54,7 +56,15 @@ public static class ConfigStore
             throw new ConfigException($"配置文件内容为空: {path}");
         }
 
-        return FromDto(dto);
+        var config = FromDto(dto);
+        var errors = config.Validate();
+        if (errors.Count > 0)
+        {
+            throw new InvalidConfigException(
+                $"配置非法: {path}{Environment.NewLine}{string.Join(Environment.NewLine, errors)}");
+        }
+
+        return config;
     }
 
     public static MeshConfig LoadOrDefault(string path) =>
@@ -116,6 +126,15 @@ public sealed class ConfigException : Exception
 
     public ConfigException(string message, Exception innerException)
         : base(message, innerException)
+    {
+    }
+}
+
+/// <summary>配置内容未过校验(MeshConfig.Validate 错误清单非空)时抛出;消息含全部错误行。</summary>
+public sealed class InvalidConfigException : Exception
+{
+    public InvalidConfigException(string message)
+        : base(message)
     {
     }
 }
