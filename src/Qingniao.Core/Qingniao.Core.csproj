@@ -7,6 +7,13 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.16" />
+    <!-- R-M2-1(2026-12-17 实测门):net10.0 in-box 无 Ed25519/X25519(typeof 探针 CS0234),
+         Ed25519 签名与 X25519 密钥交换改用 NSec(libsodium 绑定,计划已预授权);in-box 优先边界不变:
+         ChaCha20Poly1305 / HKDF / SHA-256 / 随机源仍用 System.Security.Cryptography。 -->
+    <PackageReference Include="NSec.Cryptography" Version="26.4.0" />
+    <!-- T1 yggdrasil 密钥同款包引用:net10.0(非 net10.0-windows)TFM 下 FileSecurity/GetAccessControl
+         等 Windows ACL API 不在 in-box,Qingniao.Mesh 已实证该包可用。 -->
+    <PackageReference Include="System.IO.FileSystem.AccessControl" Version="4.7.0" />
   </ItemGroup>
 
 </Project>
