@@ -118,7 +118,11 @@ if (yggTarget is not null)
             {
                 var remote = new IPEndPoint(IPAddress.Any, 0);
                 var data = publicSocket.Receive(ref remote);
-                if (data.AsSpan().SequenceEqual(punch)) continue; // 打洞包不出桥
+                if (data.AsSpan().SequenceEqual(punch))
+                {
+                    Console.WriteLine($"[punch-in] 收到打洞包 来源 {remote}"); // 入站可见性(此前静默丢弃导致无法判别丢在哪层)
+                    continue;
+                }
                 var p = Volatile.Read(ref peer);
                 if (p is not null && !remote.Equals(p)) continue; // 尖刺:仅认登记的对端
                 lock (sendLock) { replySocket.Send(data, data.Length, yggTarget); }
@@ -186,7 +190,11 @@ if (localListenStr is not null)
             {
                 var remote = new IPEndPoint(IPAddress.Any, 0);
                 var data = publicSocket.Receive(ref remote);
-                if (data.AsSpan().SequenceEqual(punch)) continue;
+                if (data.AsSpan().SequenceEqual(punch))
+                {
+                    Console.WriteLine($"[punch-in] 收到打洞包 来源 {remote}"); // 入站可见性
+                    continue;
+                }
                 IPEndPoint? target;
                 lock (lastLocalLock) { target = lastLocal; }
                 if (target is null) continue;
