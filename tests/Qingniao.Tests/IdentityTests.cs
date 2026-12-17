@@ -14,7 +14,7 @@ public class IdentityTests
 {
     private const string MagicText = "QNGIDENT1"; // 简报原文逐字(9 个 ASCII 字符)
     private const int MagicLength = 9;
-    private const int ContainerLength = MagicLength + 32 + 32;
+    private const int ContainerLength = MagicLength + 32 + 32 + 32; // 魔数 + seed + X25519 私钥 + SHA-256 完整性标签
 
     private static string CreateTempDir() =>
         Directory.CreateTempSubdirectory("qingniao-nodeid-test-").FullName;
@@ -31,8 +31,12 @@ public class IdentityTests
 
         Assert.True(File.Exists(KeyPathOf(dir)));
         var bytes = File.ReadAllBytes(KeyPathOf(dir));
-        Assert.Equal(ContainerLength, bytes.Length); // 9 魔数 + 32 seed + 32 X25519 私钥
+        Assert.Equal(ContainerLength, bytes.Length); // 9 魔数 + 32 seed + 32 X25519 私钥 + 32 SHA-256 标签
         Assert.Equal(MagicText, Encoding.ASCII.GetString(bytes, 0, MagicLength));
+        // 完整性标签(T2 审查裁定):tag = SHA-256(魔数 ‖ seed ‖ X25519 私钥)
+        var expectedTag = System.Security.Cryptography.SHA256.HashData(
+            [.. Encoding.ASCII.GetBytes(MagicText), .. identity.Ed25519Seed, .. identity.X25519StaticPrivate]);
+        Assert.Equal(expectedTag, bytes[(MagicLength + 64)..]);
 
         Assert.Equal(32, identity.Ed25519PublicKey.Length);
         Assert.Equal(32, identity.Ed25519Seed.Length);
@@ -93,14 +97,18 @@ public class IdentityTests
         Directory.Delete(dir, recursive: true);
     }
 
-    // 5. 损坏 fail-closed:截断 / 改一字节(魔数区) / 魔数整体不符 → IdentityCorruptException,
+    // 5. 损坏 fail-closed:截断 / 改一字节(魔数区) / 魔数整体不符 / seed 区改一字节 /
+    //    X25519 区改一字节 / 标签区改一字节 → IdentityCorruptException,
     //    原文件字节保持原样、目录无任何新增文件(绝不重生成)。
-    //    注:简报容器无校验和,损坏检出范围 = 长度 + 魔数(简报接口条款「长度/魔数不符」),
-    //    故「改一字节」取魔数区单字节翻转(仍可检出的最小编损坏形态)。
+    //    完整性标签(T2 审查裁定):容器追加 SHA-256 标签,密钥区任意字节翻转均可检出,
+    //    落实 P0 硬规则「私钥损坏必须 FAIL-CLOSED、禁止静默重置/换身份」。
     [Theory]
     [InlineData("truncated")]
     [InlineData("one-byte-flipped")]
     [InlineData("magic-replaced")]
+    [InlineData("seed-byte-flipped")]
+    [InlineData("x25519-byte-flipped")]
+    [InlineData("tag-byte-flipped")]
     public void CorruptedFile_ThrowsIdentityCorruptException_NeverRegenerates(string corruption)
     {
         var dir = CreateTempDir();
@@ -110,10 +118,12 @@ public class IdentityTests
         var corrupted = corruption switch
         {
             "truncated" => before[..60], // 截断(长度不符)
-            "one-byte-flipped" =>
-                [.. before[..7], (byte)(before[7] ^ 0x01), .. before[(7 + 1)..]], // 魔数区单字节翻转
+            "one-byte-flipped" => FlipByte(before, index: 7), // 魔数区单字节翻转
             "magic-replaced" =>
-                [.. Encoding.ASCII.GetBytes("XXXXXXXX"), .. before[MagicLength..]], // 魔数整体不符(长度不变)
+                [.. Encoding.ASCII.GetBytes("XXXXXXXXX"), .. before[MagicLength..]], // 9 字符整替 9 字节魔数(长度不变,走到魔数分支)
+            "seed-byte-flipped" => FlipByte(before, index: MagicLength), // seed 区首字节
+            "x25519-byte-flipped" => FlipByte(before, index: MagicLength + 32), // X25519 区首字节
+            "tag-byte-flipped" => FlipByte(before, index: MagicLength + 64), // 标签区首字节
             _ => throw new ArgumentOutOfRangeException(nameof(corruption)),
         };
         File.WriteAllBytes(keyPath, corrupted);
@@ -148,6 +158,10 @@ public class IdentityTests
 
         Directory.Delete(dir, recursive: true);
     }
+
+    /// <summary>返回指定下标单字节翻转(^0x01)后的新字节数组(不修改原数组)。</summary>
+    private static byte[] FlipByte(byte[] bytes, int index) =>
+        [.. bytes[..index], (byte)(bytes[index] ^ 0x01), .. bytes[(index + 1)..]];
 
     /// <summary>断言访问规则的身份集合恰为 {SYSTEM, Administrators, 当前用户} 且均为 FullControl Allow。</summary>
     private static void AssertFullControlForSystemAdminsCurrentUser(FileSystemSecurity security)

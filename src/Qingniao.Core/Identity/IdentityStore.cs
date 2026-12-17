@@ -37,20 +37,32 @@ public sealed class IdentityStoreException : Exception
 
 /// <summary>
 /// 基于文件的节点身份存储(M2-T2):<see cref="GetOrCreate"/> 确保身份文件存在且合法,返回节点身份。
-/// 容器格式(简报原文逐字):ASCII <c>QNGIDENT1</c> 魔数 + 32B Ed25519 seed + 32B X25519 静态私钥,
-/// 共 73 字节。注:简报「[8字节ASCII "QNGIDENT1"]」中字符串实为 9 个 ASCII 字符,与「8字节」计数矛盾;
+/// 容器格式(简报原文逐字 + T2 审查裁定扩展):ASCII <c>QNGIDENT1</c> 魔数 + 32B Ed25519 seed +
+/// 32B X25519 静态私钥 + 32B SHA-256 完整性标签,共 105 字节;标签 = SHA-256(魔数 ‖ seed ‖ X25519 私钥)。
+/// 注一:简报「[8字节ASCII "QNGIDENT1"]」中字符串实为 9 个 ASCII 字符,与「8字节」计数矛盾;
 /// 按字符串逐字采纳(9 字节魔数),偏差已记入任务报告。
+/// 注二(完整性标签为 T2 审查 Round 1 裁定,格式扩展):简报原 73B 容器无校验和,密钥区任意字节翻转
+/// 会被静默当作另一合法身份接受(无异常、无日志的信任断裂),违反 P0 硬规则「私钥损坏必须 FAIL-CLOSED、
+/// 禁止静默重置/换身份」;设计文档为约束权威,T3 尚未消费该格式,零迁移成本,故裁定立即采纳。
 /// 文件为 <c>&lt;directory&gt;\app-identity.keys</c>;ACL 与 T1 yggdrasil 密钥一致:目录与文件禁用继承,
-/// SYSTEM / Administrators / 当前用户 FullControl(不加 DPAPI)。fail-closed:已有文件长度/魔数不符
+/// SYSTEM / Administrators / 当前用户 FullControl(不加 DPAPI)。fail-closed:已有文件长度/魔数/标签不符
 /// 即抛 <see cref="IdentityCorruptException"/>,绝不静默重生成(防止信任断裂);写入原子(temp + File.Move),
 /// 并发首启安全(竞争失败方改走读路径)。
-/// 损坏检出范围 = 长度 + 魔数(简报接口条款原文「长度/魔数不符」;容器无校验和,密钥区任意字节
-/// 皆为算法可导入的合法材料,故密钥区单字节翻转不可检出——同一文件读取结果仍稳定一致,属简报容器格式的既定取舍)。
 /// </summary>
 public sealed class IdentityStore
 {
     /// <summary>容器魔数(简报原文逐字,9 字节 ASCII)。</summary>
     private static readonly byte[] Magic = Encoding.ASCII.GetBytes("QNGIDENT1");
+
+    /// <summary>SHA-256 完整性标签长度(字节)。</summary>
+    private const int TagLength = 32;
+
+    /// <summary>标签覆盖区长度:魔数 + seed + X25519 私钥(字节)。</summary>
+    private static int ContentLength =>
+        Magic.Length + NodeIdentity.Ed25519SeedLength + NodeIdentity.X25519StaticPrivateLength;
+
+    /// <summary>容器总长:内容 + 完整性标签(字节)。</summary>
+    private static int ContainerLength => ContentLength + TagLength;
 
     private const string KeyFileName = "app-identity.keys";
 
@@ -96,13 +108,19 @@ public sealed class IdentityStore
         RandomNumberGenerator.GetBytes(NodeIdentity.Ed25519SeedLength),
         RandomNumberGenerator.GetBytes(NodeIdentity.X25519StaticPrivateLength));
 
-    /// <summary>身份序列化为容器字节:魔数 + Ed25519 seed + X25519 静态私钥。</summary>
-    private static byte[] ToContainer(NodeIdentity identity) =>
-        [.. Magic, .. identity.Ed25519Seed, .. identity.X25519StaticPrivate];
+    /// <summary>身份序列化为容器字节:魔数 + Ed25519 seed + X25519 静态私钥 + SHA-256 完整性标签。</summary>
+    private static byte[] ToContainer(NodeIdentity identity)
+    {
+        var content = new byte[ContentLength];
+        Magic.CopyTo(content, 0);
+        identity.Ed25519Seed.CopyTo(content, Magic.Length);
+        identity.X25519StaticPrivate.CopyTo(content, Magic.Length + NodeIdentity.Ed25519SeedLength);
+        return [.. content, .. SHA256.HashData(content)]; // tag = SHA-256(魔数 ‖ seed ‖ X25519 私钥)
+    }
 
     // -------------------------------------------------------------- 读与校验
 
-    /// <summary>读取并 fail-closed 校验身份文件(长度/魔数,材料再经 <see cref="NodeIdentity"/> 导入校验)。</summary>
+    /// <summary>读取并 fail-closed 校验身份文件(长度/魔数/完整性标签,材料再经 <see cref="NodeIdentity"/> 导入校验)。</summary>
     private NodeIdentity ReadValidated()
     {
         byte[] bytes;
@@ -121,17 +139,19 @@ public sealed class IdentityStore
             $"节点身份文件损坏,拒绝自动重生成(fail-closed):{FilePath}(原因:{reason})。" +
             "绝不自动删除或重生成已有身份;如确认可废弃该身份,请人工备份后删除文件并重启。");
 
-        if (bytes.Length != Magic.Length + NodeIdentity.Ed25519SeedLength + NodeIdentity.X25519StaticPrivateLength)
-            Fail($"长度 {bytes.Length} 字节,应为 {Magic.Length + NodeIdentity.Ed25519SeedLength + NodeIdentity.X25519StaticPrivateLength}" +
-                $"(魔数 {Magic.Length}B + seed {NodeIdentity.Ed25519SeedLength}B + X25519 私钥 {NodeIdentity.X25519StaticPrivateLength}B)");
+        if (bytes.Length != ContainerLength)
+            Fail($"长度 {bytes.Length} 字节,应为 {ContainerLength}" +
+                $"(魔数 {Magic.Length}B + seed {NodeIdentity.Ed25519SeedLength}B + X25519 私钥 {NodeIdentity.X25519StaticPrivateLength}B + 完整性标签 {TagLength}B)");
         if (!bytes.AsSpan(0, Magic.Length).SequenceEqual(Magic))
             Fail("魔数不匹配(不是 QNGIDENT1 容器)");
+        if (!SHA256.HashData(bytes.AsSpan(0, ContentLength)).AsSpan().SequenceEqual(bytes.AsSpan(ContentLength)))
+            Fail("完整性标签不匹配(密钥区已损坏或被篡改)");
 
         try
         {
             return new NodeIdentity(
                 bytes[Magic.Length..(Magic.Length + NodeIdentity.Ed25519SeedLength)],
-                bytes[(Magic.Length + NodeIdentity.Ed25519SeedLength)..]);
+                bytes[(Magic.Length + NodeIdentity.Ed25519SeedLength)..ContentLength]);
         }
         catch (Exception exception)
         {
