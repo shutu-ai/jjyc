@@ -21,4 +21,9 @@
     <ProjectReference Include="..\..\src\Qingniao.Core\Qingniao.Core.csproj" />
   </ItemGroup>
 
+  <!-- 测试资产随生成输出落地(规范向量 JSON 等测试在运行期按 AppContext.BaseDirectory 读取) -->
+  <ItemGroup>
+    <None Update="TestAssets\**\*.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>
