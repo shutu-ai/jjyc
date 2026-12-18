@@ -227,7 +227,9 @@ public sealed class SessionCrypto : IAsyncDisposable
 /// 每流记录数上限 <see cref="MaxRecordsPerStream"/>(2^31,无 rekey)。</para>
 /// <para>失败语义(fail-closed,绝无明文兜底):长度越界(发送明文超上限 / 声明长度与记录不符 / 超上限)、认证失败、
 /// 重放或乱序(计数器只前进,重复与错位的记录必然认证失败)、记录数达上限 → 抛 <see cref="NoiseProtocolException"/>
-/// 并立即清零流密钥,该流此后任何调用同样抛出;所属会话释放后抛 <see cref="ObjectDisposedException"/>。</para>
+/// 并立即清零流密钥,该流此后任何调用同样抛出;所属会话释放后抛 <see cref="ObjectDisposedException"/>。
+/// 并发置死同样不留窗口:<see cref="Protect"/> 在加密之后复查存活,若期间该流已被置死(密钥已就地清零),
+/// 则丢弃记录并抛出,绝不返回在全零密钥下加密的记录。</para>
 /// <para>并发:<see cref="Protect"/>/<see cref="Unprotect"/> 可多线程调用,nonce 经原子预留绝不重用;并发 Protect
 /// 的记录先后顺序由调用方保证(流内必须按生成顺序发送)。</para>
 /// </summary>
@@ -266,8 +268,9 @@ public sealed class StreamCrypto
     /// <exception cref="NoiseProtocolException">明文超过 1MB、记录数达上限,或该流 / 会话已不可用。</exception>
     public byte[] Protect(ReadOnlyMemory<byte> plaintext)
     {
-        var plain = plaintext.Span;
         EnsureUsable();
+        // 明文跨度刻意在存活检查之后才取:这也是「加密期间流被置死」回归测试的确定性注入点(I-1)
+        var plain = plaintext.Span;
         if (plain.Length > MaxPlaintextLength)
             Die($"Protect 明文 {plain.Length} 字节超过单条记录上限 {MaxPlaintextLength} 字节(1MB)。");
 
@@ -275,6 +278,15 @@ public sealed class StreamCrypto
         var record = new byte[OverheadLength + plain.Length];
         BinaryPrimitives.WriteUInt32LittleEndian(record, (uint)plain.Length);
         NoisePrimitives.Encrypt(_key, nonce, associatedData: ReadOnlySpan<byte>.Empty, plain, record.AsSpan(LengthPrefixLength));
+
+        // 加密后的存活复查(I-1):并发线程可能在上面的存活检查之后调用 Die 并就地清零流密钥——
+        // 那样这条记录是在全零密钥下加密的,任何人都能解开,绝不能返回。
+        // Die 先置死再清零,且置死与本次复查都是全栅栏:凡读到被清零密钥的线程,这里必能看到死亡标志。
+        if (Interlocked.CompareExchange(ref _dead, 0, 0) != 0)
+        {
+            CryptographicOperations.ZeroMemory(record);
+            throw new NoiseProtocolException("该流在加密期间已因协议失败不可用(fail-closed,绝无明文兜底),本次记录已丢弃。");
+        }
         return record;
     }
 
@@ -296,6 +308,7 @@ public sealed class StreamCrypto
         var nonce = ReserveNonce();
         try
         {
+            // 解密侧无需加密后那种存活复查:被清零或撕裂的密钥必然通不过 tag 校验,不可能交出明文
             return NoisePrimitives.Decrypt(_key, nonce, ReadOnlySpan<byte>.Empty, span[LengthPrefixLength..]);
         }
         catch (AuthenticationTagMismatchException exception)
@@ -322,10 +335,13 @@ public sealed class StreamCrypto
             throw new NoiseProtocolException("该流已因协议失败不可再用(fail-closed,绝无明文兜底)。");
     }
 
-    /// <summary>协议失败:置死该流并清零流密钥,随后抛出。</summary>
+    /// <summary>
+    /// 协议失败:置死该流并清零流密钥,随后抛出。置死用全栅栏(Interlocked),保证其它线程不会先看到被清零的密钥、
+    /// 后看到死亡标志——<see cref="Protect"/> 的加密后复查正是以此把「并发置死」的窗口关死。
+    /// </summary>
     private void Die(string message, Exception? innerException = null)
     {
-        Volatile.Write(ref _dead, 1);
+        Interlocked.Exchange(ref _dead, 1);
         CryptographicOperations.ZeroMemory(_key);
         throw new NoiseProtocolException(message, innerException);
     }

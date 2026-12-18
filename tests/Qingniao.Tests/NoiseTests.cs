@@ -1,11 +1,8 @@
 using System.Buffers.Binary;
-using System.IO.Pipes;
 using System.Security.Cryptography;
-using System.Text;
-using System.Text.Json;
-using System.Threading.Channels;
 using Qingniao.Core.Crypto;
 using Qingniao.Core.Identity;
+using static Qingniao.Tests.NoiseTestSupport;
 
 namespace Qingniao.Tests;
 
@@ -19,13 +16,6 @@ namespace Qingniao.Tests;
 public class NoiseTests
 {
     private const string ProtocolName = "Noise_XX_25519_ChaChaPoly_SHA256";
-    private const int HandshakeMessageCount = 3;
-    private const string SpecVectorPath = "TestAssets/noise-vectors-xx.json";
-
-    private static readonly byte[] Sample = Encoding.UTF8.GetBytes("qingniao noise record");
-
-    /// <summary>单次等待上限:对端在握手失败后不关闭连接之类的回归必须快速失败,而不是让测试挂死。</summary>
-    private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(15);
 
     // ---------------------------------------------------------------- (a) 规范向量
 
@@ -84,61 +74,6 @@ public class NoiseTests
         }
 
         Assert.Equal(6, vector.Messages.Count); // 3 条握手 + 3 条 split 后传输,后者必须真实跑到
-    }
-
-    public sealed record SpecMessage(byte[] Payload, byte[] Ciphertext);
-
-    public sealed record SpecVector(
-        string Source,
-        string ProtocolName,
-        byte[] InitPrologue,
-        byte[] InitStatic,
-        byte[] InitEphemeral,
-        byte[] RespPrologue,
-        byte[] RespStatic,
-        byte[] RespEphemeral,
-        byte[] HandshakeHash,
-        IReadOnlyList<SpecMessage> Messages);
-
-    /// <summary>读取已落库的规范向量资产(缺失即失败,绝不静默跳过)。条目字段原样:cacophony 用 protocol_name,noise-c 用 name。</summary>
-    private static IReadOnlyList<SpecVector> LoadSpecVectors()
-    {
-        using var document = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, SpecVectorPath)));
-        return document.RootElement.GetProperty("vectors").EnumerateArray()
-            .Select(entry => new SpecVector(
-                entry.GetProperty("_source").GetString()!,
-                entry.TryGetProperty("protocol_name", out var protocolName)
-                    ? protocolName.GetString()!
-                    : entry.GetProperty("name").GetString()!,
-                Hex(entry, "init_prologue"),
-                Hex(entry, "init_static"),
-                Hex(entry, "init_ephemeral"),
-                Hex(entry, "resp_prologue"),
-                Hex(entry, "resp_static"),
-                Hex(entry, "resp_ephemeral"),
-                Hex(entry, "handshake_hash"),
-                entry.GetProperty("messages").EnumerateArray()
-                    .Select(message => new SpecMessage(Hex(message, "payload"), Hex(message, "ciphertext")))
-                    .ToList()))
-            .ToList();
-    }
-
-    private static byte[] Hex(JsonElement element, string name) => Convert.FromHexString(element.GetProperty(name).GetString()!);
-
-    /// <summary>用向量密钥跑完 3 条握手消息,返回发起方 split 密钥(确定性,供 HKDF 派生测试复用)。</summary>
-    private static NoiseTransportKeys RunSpecHandshake(SpecVector vector)
-    {
-        using var initiator = new NoiseXxHandshake(isInitiator: true, vector.InitStatic, vector.InitEphemeral, vector.InitPrologue);
-        using var responder = new NoiseXxHandshake(isInitiator: false, vector.RespStatic, vector.RespEphemeral, vector.RespPrologue);
-        for (var index = 0; index < HandshakeMessageCount; index++)
-        {
-            var message = vector.Messages[index];
-            if (index % 2 == 0)
-                responder.ReadMessage(initiator.WriteMessage(message.Payload));
-            else
-                initiator.ReadMessage(responder.WriteMessage(message.Payload));
-        }
-        return initiator.Split();
     }
 
     // ---------------------------------------------------------------- (b) 管道握手
@@ -338,44 +273,6 @@ public class NoiseTests
         }
     }
 
-    /// <summary>
-    /// 流氓对端用的身份绑定:生成时按场景篡改 payload,验证逻辑照常(并信任诚实一方,
-    /// 使流氓发起方能走完第 2 条消息、真正发出被篡改的第 3 条消息)。
-    /// </summary>
-    private static INoiseIdentityBinding RogueBinding(
-        NodeIdentity rogue, NodeIdentity honest, byte[] swappedPublicKey, string scenario)
-    {
-        var genuine = new Ed25519IdentityBinding(rogue, trustedFingerprints: [honest.Fingerprint]);
-        Func<ReadOnlySpan<byte>, ReadOnlySpan<byte>, byte[]> corrupt = scenario switch
-        {
-            "responder-pubkey-swapped" or "initiator-pubkey-swapped-to-trusted" =>
-                (payload, _) => [.. swappedPublicKey, .. payload[32..]],
-            "responder-signature-stale" or "initiator-signature-stale" =>
-                (_, transcriptHash) => genuine.CreatePayload(WithOneBitFlipped(transcriptHash)),
-            _ => (payload, _) => [.. payload[..32], .. RandomNumberGenerator.GetBytes(64)],
-        };
-        return new CorruptingBinding(genuine, corrupt);
-    }
-
-    private static byte[] WithOneBitFlipped(ReadOnlySpan<byte> bytes)
-    {
-        var flipped = bytes.ToArray();
-        flipped[0] ^= 0x01;
-        return flipped;
-    }
-
-    /// <summary>装饰器:payload 生成后篡改,其余委托给真实绑定。</summary>
-    private sealed class CorruptingBinding(
-        Ed25519IdentityBinding inner,
-        Func<ReadOnlySpan<byte>, ReadOnlySpan<byte>, byte[]> corrupt) : INoiseIdentityBinding
-    {
-        public byte[] CreatePayload(ReadOnlySpan<byte> transcriptHashBefore) =>
-            corrupt(inner.CreatePayload(transcriptHashBefore), transcriptHashBefore);
-
-        public string VerifyPayload(ReadOnlySpan<byte> payload, ReadOnlySpan<byte> transcriptHashBefore) =>
-            inner.VerifyPayload(payload, transcriptHashBefore);
-    }
-
     // M2-D 签名对象的已知答案,钉死简报原文「签名对象 = 协议名 ASCII ‖ 该消息前的 transcript hash」与 payload 布局:
     // 用 RFC 8032 测试向量 1 的 seed,transcript hash 取 32 个 0x00。期望签名由 OpenSSL 3.5 独立生成
     // (PKCS#8 = 302e020100300506032b657004220420 ‖ seed;openssl pkeyutl -sign -rawin),不是本实现自证;
@@ -419,6 +316,22 @@ public class NoiseTests
 
         Assert.Throws<NoiseProtocolException>(() => receiver.Unprotect(Tamper(record, tamper)));
         Assert.Throws<NoiseProtocolException>(() => receiver.Unprotect(sender.Protect(plaintext)));
+    }
+
+    // I-1:Protect 通过存活检查之后,另一线程令该流协议失败并就地清零密钥——加密只能在全零密钥下完成,
+    //      这条记录绝不能返回(否则任何知道记录序号的人都能解开)。加密后的存活复查必须抛出。
+    //      确定性注入点:明文由自定义 MemoryManager 承载,Protect 在存活检查之后才读取 plaintext.Span。
+    [Fact]
+    public void Protect_WhenStreamDiesDuringEncryption_ThrowsInsteadOfReturningZeroKeyRecord()
+    {
+        var stream = new StreamCrypto(RandomNumberGenerator.GetBytes(NoisePrimitives.KeyLength), session: null);
+        using var killed = new ManualResetEventSlim();
+        var plaintext = new KillerMemoryManager(Sample, () => KillFromAnotherThread(stream, killed));
+
+        var failure = Assert.Throws<NoiseProtocolException>(() => stream.Protect(plaintext.AsMemory()));
+
+        Assert.Contains("加密期间", failure.Message, StringComparison.Ordinal); // 命中的是加密后的复查,而非入口检查
+        Assert.Throws<NoiseProtocolException>(() => stream.Protect(Sample)); // 该流此后不可再用
     }
 
     // (f) 流内序号重放 → 抛:计数器只前进,重复投递的记录必然认证失败;乱序(序号回退)同理。
@@ -465,30 +378,6 @@ public class NoiseTests
 
         await Within(Task.WhenAll(
             RunLaneAsync(pair, streamKind: 0, recordsPerStream), RunLaneAsync(pair, streamKind: 1, recordsPerStream)));
-    }
-
-    private static async Task RunLaneAsync(SessionPair pair, byte streamKind, int records)
-    {
-        var sender = pair.Initiator.OpenStreamKey(streamKind, senderStreamSeq: 0, sending: true);
-        var receiver = pair.Responder.OpenStreamKey(streamKind, senderStreamSeq: 0, sending: false);
-        var channel = Channel.CreateUnbounded<byte[]>();
-        var producer = Task.Run(async () =>
-        {
-            for (var index = 0; index < records; index++)
-            {
-                channel.Writer.TryWrite(sender.Protect(Payload(streamKind, index)));
-                await Task.Yield(); // 让出线程,促成两流交错
-            }
-            channel.Writer.Complete();
-        });
-        var consumer = Task.Run(async () =>
-        {
-            var index = 0;
-            await foreach (var record in channel.Reader.ReadAllAsync())
-                Assert.Equal(Payload(streamKind, index++), receiver.Unprotect(record));
-            Assert.Equal(records, index);
-        });
-        await Within(Task.WhenAll(producer, consumer));
     }
 
     // (h) HKDF 派生:同输入同密钥(发起方发送方向 = 响应方接收方向;确定性 split 下两个会话同输入 ⇒ 同密文);
@@ -566,24 +455,6 @@ public class NoiseTests
         Assert.Equal(reverse, initiator.OpenStreamKey(1, 3, sending: false).Protect(Sample));
     }
 
-    /// <summary>独立于实现、直接按 M2-F 字节布局重算的一条记录。</summary>
-    private static byte[] IndependentRecord(
-        byte[] directionMasterKey, byte direction, byte streamKind, ulong senderStreamSeq, byte[] plaintext)
-    {
-        var info = new byte[10];
-        info[0] = direction;
-        info[1] = streamKind;
-        BinaryPrimitives.WriteUInt64LittleEndian(info.AsSpan(2), senderStreamSeq);
-        var key = new byte[32];
-        HKDF.DeriveKey(HashAlgorithmName.SHA256, directionMasterKey, key, ReadOnlySpan<byte>.Empty, info);
-
-        var record = new byte[sizeof(uint) + plaintext.Length + 16];
-        BinaryPrimitives.WriteUInt32LittleEndian(record, (uint)plaintext.Length);
-        using var cipher = new ChaCha20Poly1305(key);
-        cipher.Encrypt(new byte[12], plaintext, record.AsSpan(4, plaintext.Length), record.AsSpan(4 + plaintext.Length), ReadOnlySpan<byte>.Empty);
-        return record;
-    }
-
     // (i) > 1MB 明文拒绝且该流不可再用;恰 1MB 允许并往返;接收侧声明长度超上限的记录拒绝。
     [Fact]
     public async Task I_PlaintextOverOneMegabyte_Rejected_ExactlyOneMegabyteAccepted()
@@ -642,19 +513,6 @@ public class NoiseTests
 
         for (ulong nonce = 0; nonce < (ulong)records.Length; nonce++)
             Assert.Single(records, record => TryDecrypt(key, nonce, record));
-    }
-
-    private static bool TryDecrypt(byte[] key, ulong nonce, byte[] record)
-    {
-        try
-        {
-            NoisePrimitives.Decrypt(key, nonce, ReadOnlySpan<byte>.Empty, record[sizeof(uint)..]);
-            return true;
-        }
-        catch (AuthenticationTagMismatchException)
-        {
-            return false;
-        }
     }
 
     // ---------------------------------------------------------------- 握手传输失败与生命周期
@@ -792,331 +650,6 @@ public class NoiseTests
         {
             transport.Dispose();
             peer.Dispose();
-        }
-    }
-
-    // ---------------------------------------------------------------- 测试构件
-
-    private static async Task<T> Within<T>(Task<T> task) => await task.WaitAsync(TestTimeout);
-
-    private static Task Within(Task task) => task.WaitAsync(TestTimeout);
-
-    private static Task Within(ValueTask task) => task.AsTask().WaitAsync(TestTimeout);
-
-    /// <summary>断言传输已被释放:读操作立即抛 ObjectDisposedException(带上限——未释放的管道读会一直阻塞)。</summary>
-    private static async Task AssertDisposedAsync(Stream transport) =>
-        await Within(Assert.ThrowsAsync<ObjectDisposedException>(() => transport.ReadAsync(new byte[1], 0, 1, CancellationToken.None)));
-
-    private static NodeIdentity NewIdentity() =>
-        new(RandomNumberGenerator.GetBytes(NodeIdentity.Ed25519SeedLength), RandomNumberGenerator.GetBytes(NodeIdentity.X25519StaticPrivateLength));
-
-    private static byte[] Payload(byte streamKind, int index)
-    {
-        var payload = new byte[8 + index % 50];
-        payload[0] = streamKind;
-        BinaryPrimitives.WriteInt32LittleEndian(payload.AsSpan(1), index);
-        return payload;
-    }
-
-    private static byte[] Tamper(byte[] record, string tamper) => tamper switch
-    {
-        "ciphertext-byte-flipped" => FlipByte(record, sizeof(uint)),
-        "tag-byte-flipped" => FlipByte(record, record.Length - 1),
-        "length-prefix-byte-flipped" => FlipByte(record, 0),
-        "truncated" => record[..^1],
-        "extended" => [.. record, 0x00],
-        _ => throw new ArgumentOutOfRangeException(nameof(tamper)),
-    };
-
-    private static byte[] FlipByte(byte[] bytes, int index) => [.. bytes[..index], (byte)(bytes[index] ^ 0x01), .. bytes[(index + 1)..]];
-
-    /// <summary>经匿名管道对跑真实握手得到的会话对(双方会话、传输与身份),测试结束统一释放。</summary>
-    private sealed class SessionPair : IAsyncDisposable
-    {
-        private SessionPair(
-            SessionCrypto initiator,
-            SessionCrypto responder,
-            PipeDuplexStream initiatorTransport,
-            PipeDuplexStream responderTransport,
-            NodeIdentity initiatorIdentity,
-            NodeIdentity responderIdentity)
-        {
-            Initiator = initiator;
-            Responder = responder;
-            InitiatorTransport = initiatorTransport;
-            ResponderTransport = responderTransport;
-            InitiatorIdentity = initiatorIdentity;
-            ResponderIdentity = responderIdentity;
-        }
-
-        internal SessionCrypto Initiator { get; }
-
-        internal SessionCrypto Responder { get; }
-
-        internal PipeDuplexStream InitiatorTransport { get; }
-
-        internal PipeDuplexStream ResponderTransport { get; }
-
-        internal NodeIdentity InitiatorIdentity { get; }
-
-        internal NodeIdentity ResponderIdentity { get; }
-
-        internal static async Task<SessionPair> ConnectAsync()
-        {
-            var (initiatorTransport, responderTransport) = CreatePipePair();
-            var initiatorIdentity = NewIdentity();
-            var responderIdentity = NewIdentity();
-            try
-            {
-                var sessions = await Within(Task.WhenAll(
-                    NoiseHandshake.InitiatorAsync(initiatorTransport, initiatorIdentity, responderIdentity.Fingerprint, CancellationToken.None),
-                    NoiseHandshake.ResponderAsync(responderTransport, responderIdentity, [initiatorIdentity.Fingerprint], CancellationToken.None)));
-                return new SessionPair(sessions[0], sessions[1], initiatorTransport, responderTransport, initiatorIdentity, responderIdentity);
-            }
-            catch
-            {
-                initiatorTransport.Dispose();
-                responderTransport.Dispose();
-                throw;
-            }
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await Initiator.DisposeAsync();
-            await Responder.DisposeAsync();
-            InitiatorTransport.Dispose();
-            ResponderTransport.Dispose();
-        }
-    }
-
-    /// <summary>一对互连的匿名管道双工流:Left 写入的字节由 Right 读到,反之亦然;任一侧释放后对端读侧 EOF。</summary>
-    private static (PipeDuplexStream Left, PipeDuplexStream Right) CreatePipePair()
-    {
-        var leftToRight = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None);
-        var rightToLeft = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.None);
-        var leftRead = new AnonymousPipeClientStream(PipeDirection.In, rightToLeft.ClientSafePipeHandle);
-        var rightRead = new AnonymousPipeClientStream(PipeDirection.In, leftToRight.ClientSafePipeHandle);
-        // 不调用 DisposeLocalCopyOfClientHandle():那是把句柄移交给子进程的用法,同进程内会连客户端流共用的高效句柄一并关闭
-        // (首个写入即 "Pipe is broken");保留副本不影响 EOF 判定——读侧 EOF 只取决于对端写句柄是否全部关闭
-        return (new PipeDuplexStream(leftRead, leftToRight), new PipeDuplexStream(rightRead, rightToLeft));
-    }
-
-    /// <summary>
-    /// 自写测试用匿名管道双工流(简报 (b)):读端与写端各为一条匿名管道;留底每次写入的字节数与内容
-    /// (用于断言握手消息定长与临时公钥新鲜)。
-    /// </summary>
-    private sealed class PipeDuplexStream : Stream
-    {
-        private readonly Stream _read;
-        private readonly Stream _write;
-        private readonly object _writeGate = new();
-
-        internal PipeDuplexStream(Stream read, Stream write)
-        {
-            _read = read;
-            _write = write;
-        }
-
-        internal List<int> WriteSizes { get; } = [];
-
-        internal MemoryStream Written { get; } = new();
-
-        public override bool CanRead => true;
-
-        public override bool CanWrite => true;
-
-        public override bool CanSeek => false;
-
-        public override long Length => throw new NotSupportedException();
-
-        public override long Position
-        {
-            get => throw new NotSupportedException();
-            set => throw new NotSupportedException();
-        }
-
-        /// <summary>只关闭写端:对端读侧随即 EOF(中继传播连接关闭用)。</summary>
-        internal void CloseWriteEnd() => _write.Dispose();
-
-        public override void Flush() => _write.Flush();
-
-        public override Task FlushAsync(CancellationToken cancellationToken) => _write.FlushAsync(cancellationToken);
-
-        public override int Read(byte[] buffer, int offset, int count) => _read.Read(buffer, offset, count);
-
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-            _read.ReadAsync(buffer, offset, count, cancellationToken);
-
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-            _read.ReadAsync(buffer, cancellationToken);
-
-        public override void Write(byte[] buffer, int offset, int count)
-        {
-            Record(buffer.AsSpan(offset, count));
-            _write.Write(buffer, offset, count);
-        }
-
-        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-        {
-            Record(buffer.AsSpan(offset, count));
-            return _write.WriteAsync(buffer, offset, count, cancellationToken);
-        }
-
-        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
-        {
-            Record(buffer.Span);
-            return _write.WriteAsync(buffer, cancellationToken);
-        }
-
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-
-        public override void SetLength(long value) => throw new NotSupportedException();
-
-        private void Record(ReadOnlySpan<byte> written)
-        {
-            lock (_writeGate)
-            {
-                WriteSizes.Add(written.Length);
-                Written.Write(written);
-            }
-        }
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing)
-            {
-                _read.Dispose();
-                _write.Dispose();
-            }
-            base.Dispose(disposing);
-        }
-    }
-
-    /// <summary>
-    /// 测试用在线中继:两侧各接一对匿名管道,双向搬运字节,可按「方向 + 绝对偏移」翻转单个比特;
-    /// 任一侧读到 EOF 即关闭另一侧写端(传播连接关闭)。
-    /// </summary>
-    private sealed class WireRelay : IAsyncDisposable
-    {
-        private readonly PipeDuplexStream _initiatorEnd;
-        private readonly PipeDuplexStream _responderEnd;
-        private readonly HashSet<long> _initiatorToResponderFlips = [];
-        private readonly HashSet<long> _responderToInitiatorFlips = [];
-        private readonly Task _initiatorToResponder;
-        private readonly Task _responderToInitiator;
-
-        internal WireRelay()
-        {
-            (InitiatorSide, _initiatorEnd) = CreatePipePair();
-            (_responderEnd, ResponderSide) = CreatePipePair();
-            _initiatorToResponder = PumpAsync(_initiatorEnd, _responderEnd, _initiatorToResponderFlips);
-            _responderToInitiator = PumpAsync(_responderEnd, _initiatorEnd, _responderToInitiatorFlips);
-        }
-
-        internal PipeDuplexStream InitiatorSide { get; }
-
-        internal PipeDuplexStream ResponderSide { get; }
-
-        /// <summary>在指定方向的字节流上,自 0 起第 <paramref name="offset"/> 个字节经过时翻转 1 个比特。</summary>
-        internal void FlipByte(bool initiatorToResponder, long offset)
-        {
-            var flips = initiatorToResponder ? _initiatorToResponderFlips : _responderToInitiatorFlips;
-            lock (flips)
-                flips.Add(offset);
-        }
-
-        private static async Task PumpAsync(PipeDuplexStream from, PipeDuplexStream to, HashSet<long> flips)
-        {
-            var buffer = new byte[4096];
-            long offset = 0;
-            try
-            {
-                while (true)
-                {
-                    var read = await from.ReadAsync(buffer, 0, buffer.Length, CancellationToken.None);
-                    if (read == 0)
-                        break;
-                    for (var index = 0; index < read; index++)
-                    {
-                        lock (flips)
-                        {
-                            if (flips.Remove(offset + index))
-                                buffer[index] ^= 0x01;
-                        }
-                    }
-                    await to.WriteAsync(buffer.AsMemory(0, read));
-                    offset += read;
-                }
-            }
-            catch (Exception exception) when (exception is IOException or ObjectDisposedException)
-            {
-                // 一侧已关闭:停止搬运
-            }
-            finally
-            {
-                to.CloseWriteEnd();
-            }
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            InitiatorSide.Dispose();
-            ResponderSide.Dispose();
-            // 尽力等待泵退出(带上限):清理阶段不因残留泵挂死,也不掩盖测试体内的原始失败
-            await Task.WhenAny(Task.WhenAll(_initiatorToResponder, _responderToInitiator), Task.Delay(TestTimeout));
-            _initiatorEnd.Dispose();
-            _responderEnd.Dispose();
-        }
-    }
-
-    /// <summary>永不返回数据的双工传输:读操作只随取消令牌结束(确定性验证取消路径)。</summary>
-    private sealed class SilentTransport : Stream
-    {
-        internal bool WasDisposed { get; private set; }
-
-        public override bool CanRead => true;
-
-        public override bool CanWrite => true;
-
-        public override bool CanSeek => false;
-
-        public override long Length => throw new NotSupportedException();
-
-        public override long Position
-        {
-            get => throw new NotSupportedException();
-            set => throw new NotSupportedException();
-        }
-
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-        {
-            await Task.Delay(Timeout.Infinite, cancellationToken);
-            return 0;
-        }
-
-        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
-            ValueTask.CompletedTask;
-
-        public override void Flush()
-        {
-        }
-
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-
-        public override void Write(byte[] buffer, int offset, int count)
-        {
-        }
-
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-
-        public override void SetLength(long value) => throw new NotSupportedException();
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing)
-                WasDisposed = true;
-            base.Dispose(disposing);
         }
     }
 }
