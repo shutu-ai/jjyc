@@ -19,6 +19,14 @@
     <!-- T1 yggdrasil 密钥同款包引用:net10.0(非 net10.0-windows)TFM 下 FileSecurity/GetAccessControl
          等 Windows ACL API 不在 in-box,Qingniao.Mesh 已实证该包可用。 -->
     <PackageReference Include="System.IO.FileSystem.AccessControl" Version="4.7.0" />
+    <!-- R-M2 选型(M2-T5 Step 0 实测门,2026-12-18):DXGI Desktop Duplication / D3D11 视频处理器的 COM 绑定用
+         Vortice.Direct3D11(最新稳定版;nuget.org 无 10.x,版本线为 1.x–3.x)。in-box 无 D3D11/DXGI 绑定
+         (探针 CS0246:net10.0 不引包时连 Windows.Graphics.DirectX 等 WinRT 互操作类型都不存在),
+         硬约束 #6 的 in-box 优先边界不破。能力核查:IDXGIOutputDuplication、IDXGIOutput5.DuplicateOutput1、
+         ID3D11VideoDevice(含 ID3D11VideoDevice1)、ID3D11VideoProcessor、ID3D11VideoContext、ID3D11Multithread
+         全覆盖,无需 R-M2-2 手写互操作。传递依赖:Vortice.DXGI / Vortice.DirectX / Vortice.Mathematics 及绑定层自身的
+         COM 封送运行时 SharpGen.Runtime(2.4.2-beta,同版本线均依赖)。MIT。 -->
+    <PackageReference Include="Vortice.Direct3D11" Version="3.9.0" />
   </ItemGroup>
 
 </Project>
