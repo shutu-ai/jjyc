@@ -39,9 +39,26 @@ public class MeshConfigValidationTests
     }
 
     [Fact]
+    public void Default_SessionPort_Is_13381()
+    {
+        Assert.Equal(13381, new MeshConfig().SessionPort);
+        Assert.Empty(new MeshConfig().Validate());
+    }
+
+    [Theory]
+    [InlineData(1023)]
+    [InlineData(65536)]
+    public void SessionPortOutsideRange_IsReported(int port)
+    {
+        var error = Assert.Single(new MeshConfig { SessionPort = port }.Validate());
+        Assert.Contains("SessionPort", error);
+        Assert.Contains(port.ToString(), error);
+    }
+
+    [Fact]
     public void PortBoundaries_AreValid()
     {
-        Assert.Empty(new MeshConfig { MeshPort = 1024, AdminPort = 65535 }.Validate());
+        Assert.Empty(new MeshConfig { MeshPort = 1024, AdminPort = 65535, SessionPort = 13381 }.Validate());
     }
 
     [Theory]

@@ -11,6 +11,9 @@ public sealed record MeshConfig
 
     public int AdminPort { get; init; } = 13372;
 
+    /// <summary>会话承载(QUIC)监听端口(M2-T4):被控端在该端口接受主控端的加密会话连接。默认 13381。</summary>
+    public int SessionPort { get; init; } = 13381;
+
     public string YggdrasilExePath { get; init; } = "tools/yggdrasil/yggdrasil.exe";
 
     public IReadOnlyList<string> VpnCidrs { get; init; } = [];
@@ -56,8 +59,8 @@ public sealed record MeshConfig
     private const int MaxPort = 65535;
 
     /// <summary>
-    /// 校验配置合法性(M2 T1),返回错误清单,空清单 = 合法。
-    /// 覆盖:MeshPort/AdminPort ∈ [1024, 65535];VpnCidrs 每项须 a.b.c.d/nn 形式
+    /// 校验配置合法性(M2 T1 / T4 SessionPort),返回错误清单,空清单 = 合法。
+    /// 覆盖:MeshPort/AdminPort/SessionPort ∈ [1024, 65535];VpnCidrs 每项须 a.b.c.d/nn 形式
     /// (仅 IPv4——消费方 <c>CidrRange.EnumerateHosts</c> 只支持 IPv4);
     /// StunServers 每项须 host:port 且端口 ∈ [1, 65535];BandwidthEndpoint 为空或合法 http(s) URL。
     /// </summary>
@@ -66,6 +69,7 @@ public sealed record MeshConfig
         var errors = new List<string>();
         ValidatePort(MeshPort, nameof(MeshPort), errors);
         ValidatePort(AdminPort, nameof(AdminPort), errors);
+        ValidatePort(SessionPort, nameof(SessionPort), errors);
 
         for (var i = 0; i < VpnCidrs.Count; i++)
         {
