@@ -31,6 +31,10 @@ internal static class QuicSessionTransport
     /// <summary>载体自身不再使用流级错误码(流内失败以协议失败终结),连接选项仍需显式给定。</summary>
     internal const long DefaultStreamErrorCode = 0;
 
+    /// <summary>流级应用错误码「帧发送中止」(ASCII "QNFR"):帧载荷中途失败/取消时中止写侧所用,
+    /// 确保对端以 QuicException(StreamAborted) 失败而非把「半帧 + 优雅 FIN」当作完整帧(I-1)。</summary>
+    internal const long FrameAbortedErrorCode = 0x514E_4652;
+
     /// <summary>入站双向流上限(控制 1 + 输入 1 + 并发帧流余量)。</summary>
     internal const int MaxInboundBidirectionalStreams = 64;
 
@@ -70,9 +74,20 @@ internal static class QuicSessionTransport
         return X509CertificateLoader.LoadPkcs12(pfx, TransportPfxPassword, X509KeyStorageFlags.DefaultKeySet);
     }
 
-    /// <summary>连接被对端以「身份被拒」错误码关闭:发起方据此把连接级拒绝映射为身份拒绝。</summary>
-    internal static bool IsIdentityRejection(Exception exception) =>
-        exception is QuicException quicException && quicException.ApplicationErrorCode == IdentityRejectedErrorCode;
+    /// <summary>
+    /// 连接被对端以「身份被拒」错误码关闭:发起方据此把连接级拒绝映射为身份拒绝。
+    /// 沿内层异常链查找,避免包装路径(如输入流建立失败)把 QNID 掩埋在 InnerException 里(I-3)。
+    /// </summary>
+    internal static bool IsIdentityRejection(Exception? exception)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is QuicException quicException && quicException.ApplicationErrorCode == IdentityRejectedErrorCode)
+                return true;
+        }
+
+        return false;
+    }
 
     /// <summary>安静地关闭并释放连接:关闭/释放失败(连接已死等)不掩盖原始失败。</summary>
     internal static async Task DisposeConnectionQuietlyAsync(QuicConnection? connection, long errorCode = GracefulCloseErrorCode)
@@ -264,16 +279,17 @@ public sealed class QuicSessionServer : IAsyncDisposable
             throw;
         }
 
-        var session = new AuthenticatedSession(isInitiator: false, crypto, connection, controlStream);
+        var session = new AuthenticatedSession(crypto, connection, controlStream);
         try
         {
             await session.NegotiateHelloAsync(isInitiator: false, cancellationToken);
+            await session.BindResponderInputStreamAsync(cancellationToken); // 会话暴露前绑定输入流,I-2:AcceptAsync 返回时输入通道必然就绪
             session.StartReceivePump();
             return session;
         }
         catch
         {
-            // 协商失败/取消:会话(连同连接)一并释放,不留可用会话
+            // 协商/绑定失败/取消:会话(连同连接)一并释放,不留可用会话
             await session.DisposeAsync();
             throw;
         }
@@ -305,21 +321,22 @@ public sealed class QuicSessionServer : IAsyncDisposable
 /// <summary>
 /// 已认证会话(M2-T4):Noise_XX 握手与 SessionHello 协商完成后的 QUIC 多路复用载体,由
 /// <see cref="QuicSessionServer.AcceptAsync"/> / <see cref="QuicSessionClient.ConnectAsync"/> 产出。
-/// <para><b>流分配(修订 M2-F)</b>:每流密钥派生输入 (streamKind, senderStreamSeq) 不随记录传输,双方按流的
-/// 开启次序唯一确定——控制流 = 连接第一条双向流(发起方开启,kind=0 / seq=0);输入流 = 第二条(发起方开启,
-/// kind=1 / seq=0,开启即写 0 字节声明记录使对端可见);视频帧流 = 其后每帧一条双向流(kind=2,senderStreamSeq
-/// 发端自 0 单调递增,方向规范 M2-B:视频上行 = 被控端→主控端)。发送侧在全局闸内完成「开流 + 帧头记录上线」,
-/// 保证首字节上线顺序 = seq 分配顺序 = 对端接受次序(MsQuic 实测按启动序交付入站流),接收侧按接受序推 seq,
-/// 两端 (kind, seq) 因此无歧义。</para>
+/// <para><b>流分配(修订 M2-F + 审查裁定 I-5)</b>:每流密钥派生输入 (streamKind, senderStreamSeq) 不随记录
+/// 传输,由 QUIC 流 ID 显式推导(协议保证每流唯一且按开启序分配,与交付/接受次序无关)——发起方开启的双向流
+/// (ID % 4 == 0)依次为:控制流(ID 0,kind=0 / seq=0)、输入流(ID 4,kind=1 / seq=0,开启即写 0 字节声明记录)、
+/// 视频帧流(ID = 4n,n≥2,kind=2 / seq=n−2);响应方开启的双向流(ID % 4 == 1)全部为视频帧流
+/// (kind=2 / seq=ID/4,方向规范 M2-B:视频上行 = 被控端→主控端)。非帧流 ID(单向流,或首两条双向流被复用)
+/// = 协议故障,整会话终止。输入流在会话暴露前内联绑定(Accept/Connect 返回时输入通道必然就绪,见 I-2)。</para>
 /// <para><b>失败语义</b>:控制/输入流是会话关键流,其协议失败(含记录认证失败、流被对端提前关闭)即整会话
-/// 终止并关闭连接(fail-closed);单条视频帧流的失败只丢弃该帧,会话与其它帧流不受影响(实时视频容忍丢帧,
-/// 下一帧获得全新流与全新密钥)。任一端 <see cref="DisposeAsync"/> 即优雅关闭 QUIC 连接,对端读侧以
-/// <see cref="QuicException"/> 感知连接关闭。多线程:同一流的发送/接收各自经闸串行化,帧流可并发。</para>
+/// 终止并关闭连接(fail-closed);单条视频帧流的失败只丢弃该帧并计入 <see cref="DroppedFrameCount"/>,
+/// 会话与其它帧流不受影响(实时视频容忍丢帧,下一帧获得全新流与全新密钥)。帧发送中途失败/取消一律
+/// <c>Abort(Write)</c> 中止写侧再释放——绝不以「半帧 + 优雅 FIN」让对端把截断当完整帧(I-1)。
+/// 任一端 <see cref="DisposeAsync"/> 即优雅关闭 QUIC 连接,对端读侧以 <see cref="QuicException"/> 感知连接关闭。
+/// 多线程:同一流的发送/接收各自经闸串行化,帧流可并发(发送闸串行化开流,seq 由开流结果显式推导)。</para>
 /// </summary>
 [SupportedOSPlatform("windows")]
 public sealed class AuthenticatedSession : IAsyncDisposable
 {
-    private readonly bool _isInitiator;
     private readonly SessionCrypto _crypto;
     private readonly QuicConnection _connection;
     private readonly QuicStream _controlStream;
@@ -335,16 +352,14 @@ public sealed class AuthenticatedSession : IAsyncDisposable
     private QuicStream? _inputStream;
     private StreamCrypto? _inputSendKey;
     private StreamCrypto? _inputRecvKey;
-    private Task _inputReadyTask = Task.CompletedTask;
-    private ulong _nextOutboundFrameSeq; // 仅在 _frameSendGate 内推进
+    private long _droppedFrameCount; // 被拒收/失败的帧计数(观察信号,I-4)
     private int _disposed;
 
-    internal AuthenticatedSession(bool isInitiator, SessionCrypto crypto, QuicConnection connection, QuicStream controlStream)
+    internal AuthenticatedSession(SessionCrypto crypto, QuicConnection connection, QuicStream controlStream)
     {
         ArgumentNullException.ThrowIfNull(crypto);
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(controlStream);
-        _isInitiator = isInitiator;
         _crypto = crypto;
         _connection = connection;
         _controlStream = controlStream;
@@ -355,6 +370,9 @@ public sealed class AuthenticatedSession : IAsyncDisposable
 
     /// <summary>本会话的密码层(已认证对端指纹、每流密钥来源)。</summary>
     public SessionCrypto Crypto => _crypto;
+
+    /// <summary>被拒收/失败的视频帧计数(单调递增;单帧流失败只丢帧并在此可见,见 I-4/I-1)。</summary>
+    public long DroppedFrameCount => Interlocked.Read(ref _droppedFrameCount);
 
     // ---------------------------------------------------------------- 控制流
 
@@ -411,18 +429,17 @@ public sealed class AuthenticatedSession : IAsyncDisposable
 
     // ---------------------------------------------------------------- 输入流
 
-    /// <summary>发送一个输入批次(一记录一批次;方向规范 M2-B:主控端→被控端)。</summary>
+    /// <summary>发送一个输入批次(一记录一批次;方向规范 M2-B:主控端→被控端)。输入流在会话暴露前已绑定(I-2)。</summary>
     public async Task SendInputAsync(ReadOnlyMemory<byte> inputBatch, CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
         if (inputBatch.Length > StreamCrypto.MaxPlaintextLength)
             throw new ArgumentOutOfRangeException(nameof(inputBatch), inputBatch.Length, $"输入批次超过单条记录上限 {StreamCrypto.MaxPlaintextLength} 字节。");
 
-        await _inputReadyTask.WaitAsync(cancellationToken);
-        var (stream, sendKey, _) = GetInputLane();
         await _inputSendGate.WaitAsync(cancellationToken);
         try
         {
+            var (stream, sendKey, _) = GetInputLane(); // 未绑定即协议失败 → 在下方 catch 中整会话终止(fail-closed)
             await WriteRecordAsync(sendKey, stream, inputBatch, cancellationToken);
         }
         catch (Exception exception) when (exception is NoiseProtocolException or EndOfStreamException)
@@ -440,11 +457,10 @@ public sealed class AuthenticatedSession : IAsyncDisposable
     public async Task<byte[]> ReceiveInputAsync(CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
-        await _inputReadyTask.WaitAsync(cancellationToken);
-        var (stream, _, recvKey) = GetInputLane();
         await _inputRecvGate.WaitAsync(cancellationToken);
         try
         {
+            var (stream, _, recvKey) = GetInputLane(); // 未绑定即协议失败 → 在下方 catch 中整会话终止(fail-closed)
             return await ReadRecordAsync(recvKey, stream, cancellationToken);
         }
         catch (EndOfStreamException exception)
@@ -467,7 +483,9 @@ public sealed class AuthenticatedSession : IAsyncDisposable
 
     /// <summary>
     /// 发送一帧:新开一条双向流(帧头记录 + 载荷按 16KB 分块,流尾优雅 FIN 即帧边界)。
-    /// 并发调用安全:闸内完成「seq 分配 + 开流 + 帧头上线」,保证对端接受序与 seq 一致。
+    /// 并发调用安全:发送闸串行化开流与帧头上线;senderStreamSeq 由开流得到的实际 QUIC 流 ID 推导
+    /// (I-5:开流失败不消耗任何序号,不存在「序号已分配而流未上线」的失位)。载荷中途失败/取消
+    /// 一律 <c>Abort(Write)</c> 中止写侧再释放——绝不以「半帧 + 优雅 FIN」让对端把截断当完整帧(I-1)。
     /// </summary>
     public async Task SendVideoFrameAsync(FrameHeader header, ReadOnlyMemory<byte> h264Nals, CancellationToken cancellationToken)
     {
@@ -480,15 +498,15 @@ public sealed class AuthenticatedSession : IAsyncDisposable
         await _frameSendGate.WaitAsync(cancellationToken);
         try
         {
-            var senderStreamSeq = _nextOutboundFrameSeq++;
             stream = await _connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken);
+            var senderStreamSeq = RequireFrameStream(stream);
             sendKey = _crypto.OpenStreamKey(QuicSessionTransport.StreamKindVideo, senderStreamSeq, sending: true);
             await WriteRecordAsync(sendKey, stream, header.Serialize(), cancellationToken);
         }
         catch
         {
             if (stream is not null)
-                await stream.DisposeAsync();
+                AbortWriteQuietly(stream); // 头记录中途失败同样不得以 FIN 收场
             throw;
         }
         finally
@@ -505,9 +523,27 @@ public sealed class AuthenticatedSession : IAsyncDisposable
             }
             stream.CompleteWrites(); // 优雅 FIN:帧边界 = 流边界
         }
+        catch
+        {
+            AbortWriteQuietly(stream); // I-1:失败/取消必须中止写侧——对端见 QuicException,绝不提交截断帧
+            throw;
+        }
         finally
         {
             await stream.DisposeAsync(); // 实测:写毕 Dispose 为优雅关闭,数据与 FIN 送达对端
+        }
+    }
+
+    /// <summary>中止流的写侧(帧发送失败路径专用);中止失败不掩盖原始失败。</summary>
+    private static void AbortWriteQuietly(QuicStream stream)
+    {
+        try
+        {
+            stream.Abort(QuicAbortDirection.Write, QuicSessionTransport.FrameAbortedErrorCode);
+        }
+        catch (Exception exception) when (exception is QuicException or ObjectDisposedException)
+        {
+            // 流已不可中止:对端终将从连接关闭感知失败
         }
     }
 
@@ -527,11 +563,10 @@ public sealed class AuthenticatedSession : IAsyncDisposable
 
     // ---------------------------------------------------------------- 生命周期与协商
 
-    /// <summary>发起方:建立输入流(第二条双向流 + 0 字节声明记录);由 <see cref="QuicSessionClient.ConnectAsync"/> 调用。</summary>
+    /// <summary>发起方:建立输入流(ID 4 双向流 + 0 字节声明记录),ConnectAsync 在会话暴露前等待绑定完成(I-2)。</summary>
     internal async Task InitializeInitiatorStreamsAsync(CancellationToken cancellationToken)
     {
-        _inputReadyTask = InitiateInputStreamAsync(cancellationToken);
-        await _inputReadyTask; // 失败即连接流程失败
+        await InitiateInputStreamAsync(cancellationToken); // 失败即连接流程失败(经 ConnectAsync 失败路径清理)
     }
 
     /// <summary>会话协商:发起方先发 SessionHello、校验回执;响应方先校验来件、再回执。不匹配即断开。</summary>
@@ -549,7 +584,7 @@ public sealed class AuthenticatedSession : IAsyncDisposable
         }
     }
 
-    /// <summary>启动接收泵(协商完成后调用):响应方首条入站流为输入流,其后(以及发起方的全部入站流)按帧流处理。</summary>
+    /// <summary>启动接收泵(协商与输入流绑定完成后调用):泵只处理视频帧流,流类别与 seq 由流 ID 推导(I-5)。</summary>
     internal void StartReceivePump()
     {
         _ = RunReceivePumpAsync(_pumpCts.Token);
@@ -617,68 +652,87 @@ public sealed class AuthenticatedSession : IAsyncDisposable
             _inputStream = stream;
             _inputSendKey = _crypto.OpenStreamKey(QuicSessionTransport.StreamKindInput, 0, sending: true);
             _inputRecvKey = _crypto.OpenStreamKey(QuicSessionTransport.StreamKindInput, 0, sending: false);
-            // 0 字节声明记录:让输入流尽早对端可见,固定「第二条双向流」的接受次序(此后帧流才可按接受序推 seq)
+            // 0 字节声明记录:让输入流尽早对端可见,确立「ID 4 = 输入流、其后才是帧流」的次序
             await WriteRecordAsync(_inputSendKey, stream, ReadOnlyMemory<byte>.Empty, cancellationToken);
         }
-        catch (Exception exception) when (exception is not OperationCanceledException)
+        catch (Exception exception) when (exception is not OperationCanceledException and not QuicException)
         {
-            await DisposeAsync(); // 输入流是会话关键流:失败即整会话不可用
-            throw new NoiseProtocolException("输入流建立失败,会话未确立。", exception);
+            await DisposeAsync(); // 输入流是会话关键流:失败即整会话不可用(连接级 QuicException 原样上抛,由连接失败路径收口,I-3)
+            throw;
         }
     }
 
-    /// <summary>响应方:绑定泵收到的首条入站流为输入流(校验 0 字节声明记录)。</summary>
-    private async Task BindInboundInputStreamAsync(QuicStream stream)
+    /// <summary>
+    /// 响应方:在会话暴露前内联接受并绑定输入流(I-2)。诚实客户端的输入流(QUIC ID 4)先于一切帧流上线
+    /// (声明记录先于 hello 发出);对端若违反次序,声明记录校验必然失败 → 会话终止(fail-closed)。
+    /// </summary>
+    internal async Task BindResponderInputStreamAsync(CancellationToken cancellationToken)
+    {
+        var stream = await _connection.AcceptInboundStreamAsync(cancellationToken);
+        await BindInboundInputStreamAsync(stream, cancellationToken);
+    }
+
+    private async Task BindInboundInputStreamAsync(QuicStream stream, CancellationToken cancellationToken)
     {
         try
         {
             _inputStream = stream;
             _inputSendKey = _crypto.OpenStreamKey(QuicSessionTransport.StreamKindInput, 0, sending: true);
             _inputRecvKey = _crypto.OpenStreamKey(QuicSessionTransport.StreamKindInput, 0, sending: false);
-            var announce = await ReadRecordAsync(_inputRecvKey, stream, CancellationToken.None);
+            var announce = await ReadRecordAsync(_inputRecvKey, stream, cancellationToken);
             if (announce.Length != 0)
                 throw new NoiseProtocolException($"输入流声明记录应为 0 字节,实际 {announce.Length} 字节。");
         }
-        catch (Exception exception) when (exception is not OperationCanceledException)
+        catch (Exception exception) when (exception is not OperationCanceledException and not QuicException)
         {
-            await DisposeAsync(); // 输入流是会话关键流:失败即整会话不可用
-            throw new NoiseProtocolException("输入流建立失败,会话已终止。", exception);
+            await DisposeAsync(); // 输入流是会话关键流:失败即整会话不可用(调用方 catch 再收口连接;QuicException 原样上抛,I-3)
+            throw;
         }
     }
 
+    /// <summary>取输入流车道;未绑定即协议失败(防御性,正常流程在会话暴露前必然已绑定,I-2)。</summary>
     private (QuicStream Stream, StreamCrypto SendKey, StreamCrypto RecvKey) GetInputLane() =>
         _inputStream is not null && _inputSendKey is not null && _inputRecvKey is not null
             ? (_inputStream, _inputSendKey, _inputRecvKey)
-            : throw new InvalidOperationException("输入流尚未就绪(实现缺陷:就绪任务应先行完成)。");
+            : throw new NoiseProtocolException("输入流尚未绑定(实现缺陷:会话不应在绑定前暴露),按会话关键流失败终止。");
+
+    /// <summary>
+    /// 由 QUIC 流 ID 显式推导「视频帧流」的 senderStreamSeq(I-5 裁定):发起方开启的双向流(ID % 4 == 0):
+    /// 0=控制、1=输入、n≥2 = 帧流 seq n−2;响应方开启的双向流(ID % 4 == 1):帧流 seq n。流 ID 由 QUIC 协议
+    /// 保证唯一且按开启序分配,推导与流的交付/接受次序无关;非帧流(单向流或首两条双向流被复用)= 协议故障。
+    /// </summary>
+    private static ulong RequireFrameStream(QuicStream stream)
+    {
+        var id = (ulong)stream.Id;
+        return (id & 0x3) switch
+        {
+            0 when id >= 8 => id / 4 - 2,
+            1 => id / 4,
+            _ => throw new NoiseProtocolException($"QUIC 流 {id} 不是合法的视频帧流(单向流或控制/输入流被复用),协议故障。"),
+        };
+    }
 
     private async Task RunReceivePumpAsync(CancellationToken cancellationToken)
     {
-        var inputBound = _isInitiator; // 发起方在连接流程中自开输入流,泵只处理帧流
-        ulong nextFrameSeq = 0;
         try
         {
             while (true)
             {
                 var stream = await _connection.AcceptInboundStreamAsync(cancellationToken);
-                if (!inputBound)
-                {
-                    inputBound = true;
-                    var bound = BindInboundInputStreamAsync(stream);
-                    // 观察失败避免 UnobservedTaskException(等待输入的调用方经 _inputReadyTask 得到同一异常)
-                    _ = bound.ContinueWith(static faulted => _ = faulted.Exception, TaskContinuationOptions.OnlyOnFaulted);
-                    _inputReadyTask = bound;
-                }
-                else
-                {
-                    var senderStreamSeq = nextFrameSeq++;
-                    _ = ReadFrameStreamAsync(stream, senderStreamSeq); // 帧读取自容错:失败仅丢该帧
-                }
+                var senderStreamSeq = RequireFrameStream(stream); // 非帧流 ID = 协议故障:随 catch 收口整会话
+                _ = ReadFrameStreamAsync(stream, senderStreamSeq); // 帧读取自容错:失败仅丢该帧并计数(I-4)
             }
+        }
+        catch (OperationCanceledException)
+        {
+            _frames.Writer.TryComplete(); // 会话释放引发的取消:正常关闭路径
         }
         catch (Exception)
         {
-            // 连接断开/会话释放:帧通道完结,等待中的 ReceiveVideoFrameAsync 以协议失败返回
+            // 泵非正常退出(连接死亡/协议故障):完结帧通道并整会话终止——
+            // 不留「控制仍可用而帧全部失败」的半死会话(fail-closed,I-4)
             _frames.Writer.TryComplete();
+            await DisposeAsync();
         }
     }
 
@@ -697,16 +751,18 @@ public sealed class AuthenticatedSession : IAsyncDisposable
             {
                 var chunk = await TryReadRecordAsync(recvKey, stream, CancellationToken.None);
                 if (chunk is null)
-                    break; // 对端优雅 FIN = 帧完整
+                    break; // 对端优雅 FIN = 帧完整(发送方失败路径经 Abort 中止,I-1:不会出现「半帧 + FIN」)
                 if (payload.Length + chunk.Length > QuicSessionTransport.MaxFramePayloadLength)
                     throw new NoiseProtocolException($"帧载荷累计超过上限 {QuicSessionTransport.MaxFramePayloadLength} 字节,该帧被拒收。");
                 payload.Write(chunk);
             }
             _frames.Writer.TryWrite((header, payload.ToArray()));
         }
-        catch (Exception)
+        catch (Exception exception) when (exception is QuicException or NoiseProtocolException or EndOfStreamException or IOException or FormatException or ObjectDisposedException)
         {
-            // 流级失败语义:单帧流失败只丢弃该帧(认证失败/截断/超限),会话与其它帧流不受影响
+            // 流级失败语义:单帧流失败只丢弃该帧并计数(可观察,I-4)——会话与其它帧流不受影响。
+            // 预期类别之外(编程缺陷/OOM 等)不在拦截之列,随任务失败外溢。
+            Interlocked.Increment(ref _droppedFrameCount);
         }
         finally
         {

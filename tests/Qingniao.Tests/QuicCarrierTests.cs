@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Quic;
@@ -14,7 +15,8 @@ namespace Qingniao.Tests;
 /// <summary>
 /// QUIC 会话载体(M2-T4 Step 1):真实回环 QUIC(无需提权)上验证 (a) 握手互得指纹、(b) 控制消息逐字段往返、
 /// (c) 三种尺寸视频帧往返保序、(d) 输入批次往返、(e) 指纹不匹配双方拒绝、(f) Dispose 后对端读抛、
-/// (h) 并发帧流与控制流互不串扰、(i) 协议版本不匹配即断开。所有等待都带上限,回归时快速失败不挂死。
+/// (h) 并发帧流与控制流互不串扰、(i) 协议版本不匹配即断开,以及审查修复波的 (I-1) 帧中止不提交截断帧、
+/// (I-2) 输入通道在会话暴露前就绪。所有等待都带上限,回归时快速失败不挂死。
 /// </summary>
 [SupportedOSPlatform("windows")]
 public class QuicCarrierTests
@@ -22,6 +24,22 @@ public class QuicCarrierTests
     /// <summary>确定性测试载荷:按 (种子, 偏移) 生成的字节模式,任何串流/串密钥都会造成内容失配或认证失败。</summary>
     private static byte[] Fill(int size, int seed) =>
         Enumerable.Range(0, size).Select(i => (byte)((i * 31 + seed) % 256)).ToArray();
+
+    /// <summary>裸客户端写一条载体记录(StreamCrypto 记录格式),与载体内实现同式但独立成码。</summary>
+    private static async Task WriteRogueRecordAsync(StreamCrypto key, QuicStream stream, byte[] plaintext) =>
+        await stream.WriteAsync(key.Protect(plaintext), CancellationToken.None);
+
+    /// <summary>裸客户端读一条载体记录(4 字节小端长度前缀 + 密文 + tag)。</summary>
+    private static async Task<byte[]> ReadRogueRecordAsync(StreamCrypto key, QuicStream stream)
+    {
+        var prefix = new byte[StreamCrypto.LengthPrefixLength];
+        await stream.ReadExactlyAsync(prefix, CancellationToken.None);
+        var plainLength = BinaryPrimitives.ReadUInt32LittleEndian(prefix);
+        var record = new byte[StreamCrypto.LengthPrefixLength + (int)plainLength + NoisePrimitives.TagLength];
+        prefix.CopyTo(record, 0);
+        await stream.ReadExactlyAsync(record.AsMemory(StreamCrypto.LengthPrefixLength), CancellationToken.None);
+        return key.Unprotect(record);
+    }
 
     [Fact]
     public async Task AcceptAndConnect_ProduceSessionsWithMutualFingerprints()
@@ -98,6 +116,121 @@ public class QuicCarrierTests
     }
 
     /// <summary>
+    /// (I-2) AcceptAsync 返回后立即挂起 ReceiveInputAsync:输入通道必然已绑定——
+    /// 绝不允许立即以「未绑定」失败;对端发送后按序原样返回。
+    /// </summary>
+    [Fact]
+    public async Task InputReceiveStartedBeforeSend_PendsThenRoundTrips()
+    {
+        await using var pair = await CarrierPair.ConnectAsync();
+
+        var receive = NoiseTestSupport.Within(pair.Server.ReceiveInputAsync(CancellationToken.None));
+        await Task.Delay(50); // 给「未绑定即失败」的回归窗口以暴露机会
+        Assert.False(receive.IsCompleted);
+
+        var batch = Fill(256, seed: 0x11);
+        await NoiseTestSupport.Within(pair.Client.SendInputAsync(batch, CancellationToken.None));
+        Assert.Equal(batch, await receive);
+    }
+
+    /// <summary>
+    /// (I-1) 裸客户端在帧载荷中途 Abort(Write) 写侧:接收端把该帧计入丢弃统计、绝不提交截断帧
+    /// (「半帧 + 优雅 FIN」与完整帧不可分辨,发送方失败路径必须中止而非优雅收场),且会话仍然存活——
+    /// 中止后发出的控制消息原样抵达。
+    /// </summary>
+    [Fact]
+    public async Task AbortedMidFrame_IsDroppedNotCommitted_SessionStaysAlive()
+    {
+        var rogueIdentity = NoiseTestSupport.NewIdentity();
+        var serverIdentity = NoiseTestSupport.NewIdentity();
+        await using var server = new QuicSessionServer(
+            new IPEndPoint(IPAddress.Loopback, 0), serverIdentity, [rogueIdentity.Fingerprint]);
+        var endPoint = await NoiseTestSupport.Within(server.WaitForListenAsync());
+
+        var serverAccept = NoiseTestSupport.Within(server.AcceptAsync(CancellationToken.None));
+        var connection = await SendAbortedFrameThenControlAsync(endPoint, rogueIdentity, serverIdentity.Fingerprint);
+        try
+        {
+            var session = await serverAccept;
+
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+            while (session.DroppedFrameCount == 0 && DateTime.UtcNow < deadline)
+                await Task.Delay(50);
+            Assert.True(session.DroppedFrameCount >= 1, "中止的帧应被接收端拒收并计数(可观察信号)。");
+
+            // 截断帧绝不作为完整帧交付
+            await Assert.ThrowsAsync<TimeoutException>(
+                () => session.ReceiveVideoFrameAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(1)));
+
+            // 中止后的控制消息原样抵达:会话未受该帧流失败牵连
+            var control = await NoiseTestSupport.Within(session.ReceiveControlAsync(CancellationToken.None));
+            Assert.Equal("alive.check", control.Type);
+        }
+        finally
+        {
+            await connection.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// 裸 QUIC 客户端:合规握手与协商 → 输入流声明记录 → 开帧流写「帧头 + 部分载荷」后 Abort(Write) →
+    /// 控制流再发 alive.check。返回保持开启的连接(由调用方释放),供服务端完成断言。
+    /// </summary>
+    private static async Task<QuicConnection> SendAbortedFrameThenControlAsync(
+        IPEndPoint endPoint, NodeIdentity rogueIdentity, string serverFingerprint)
+    {
+        var connection = await QuicConnection.ConnectAsync(new QuicClientConnectionOptions
+        {
+            RemoteEndPoint = endPoint,
+            DefaultStreamErrorCode = 0x0A,
+            DefaultCloseErrorCode = 0x0B,
+            MaxInboundBidirectionalStreams = 64,
+            MaxInboundUnidirectionalStreams = 16,
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions
+            {
+                ApplicationProtocols = [new SslApplicationProtocol(QuicSessionTransport.AlpnProtocol)],
+                RemoteCertificateValidationCallback = (_, _, _, _) => true, // 节点鉴别在 Noise 层,传输证书不鉴别
+                TargetHost = "qingniao-rogue-frame-test",
+            },
+        });
+
+        // 控制流:合规握手 + SessionHello,等待回执
+        var control = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, CancellationToken.None);
+        var crypto = await NoiseTestSupport.Within(NoiseHandshake.InitiatorAsync(
+            control, rogueIdentity, serverFingerprint, CancellationToken.None));
+        var controlSend = crypto.OpenStreamKey(streamKind: 0, senderStreamSeq: 0, sending: true);
+        var controlRecv = crypto.OpenStreamKey(streamKind: 0, senderStreamSeq: 0, sending: false);
+        await WriteRogueRecordAsync(controlSend, control, ControlProtocol.CreateSessionHello().ToUtf8());
+        await ReadRogueRecordAsync(controlRecv, control);
+
+        // 输入流:0 字节声明记录(合规次序:先于一切帧流)
+        var input = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, CancellationToken.None);
+        var inputSend = crypto.OpenStreamKey(streamKind: 1, senderStreamSeq: 0, sending: true);
+        await WriteRogueRecordAsync(inputSend, input, []);
+
+        // 帧流:帧头 + 8 字节部分载荷,然后中止写侧(I-1 场景)
+        var frame = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, CancellationToken.None);
+        var frameSeq = (ulong)frame.Id / 4 - 2; // 与载体同式:由流 ID 推导 senderStreamSeq
+        var frameSend = crypto.OpenStreamKey(streamKind: 2, senderStreamSeq: frameSeq, sending: true);
+        await WriteRogueRecordAsync(frameSend, frame, new FrameHeader
+        {
+            FrameId = 900,
+            CaptureTimestampTicks = 1,
+            Flags = FrameHeader.FlagKeyFrame,
+        }.Serialize());
+        await WriteRogueRecordAsync(frameSend, frame, Fill(8, seed: 7));
+        frame.Abort(QuicAbortDirection.Write, 0x514E_4652);
+
+        // 中止后再发控制消息:证明会话仍然存活
+        await WriteRogueRecordAsync(controlSend, control, new ControlMessage
+        {
+            Type = "alive.check",
+            Body = JsonSerializer.SerializeToElement(new { ok = true }),
+        }.ToUtf8());
+        return connection;
+    }
+
+    /// <summary>
     /// (e) 指纹不匹配连接被拒,双方都抛 IdentityRejectedException。裁定场景(见任务报告):被控端信任列表不含
     /// 发起方 → 响应方在握手第 3 条消息后拒绝,并以 QUIC 连接级应用错误码(0x514E4944 "QNID")关闭连接;
     /// 发起方在协商阶段读到该错误码映射为 IdentityRejectedException(携带对端实际指纹)。
@@ -150,15 +283,18 @@ public class QuicCarrierTests
         await server.DisposeAsync();
     }
 
-    /// <summary>(f) 客户端 Dispose 后,服务端 ReceiveControlAsync 抛 QuicException(连接关闭)。</summary>
+    /// <summary>(f) 客户端 Dispose 时,服务端在途的 ReceiveControlAsync(真实使用形态:接收循环挂起中)以
+    /// QuicException 感知连接关闭——MsQuic 的流级关停先于连接级接受失败,挂起读必然先拿到关闭异常。</summary>
     [Fact]
     public async Task ClientDispose_ServerReceiveControl_ThrowsQuicException()
     {
         var pair = await CarrierPair.ConnectAsync();
+
+        var receiveTask = pair.Server.ReceiveControlAsync(CancellationToken.None);
+        await Task.Delay(50); // 让读进入挂起(对端关闭时在途失败的真实形态)
         await pair.Client.DisposeAsync();
 
-        await NoiseTestSupport.Within(Assert.ThrowsAsync<QuicException>(
-            () => pair.Server.ReceiveControlAsync(CancellationToken.None)));
+        await NoiseTestSupport.Within(Assert.ThrowsAsync<QuicException>(() => receiveTask));
 
         await pair.DisposeAsync();
     }

@@ -42,7 +42,7 @@ public static class QuicSessionClient
             // 以不落盘的包装交给握手:本端指纹不匹配时握手自行拒绝,Dispose 不产生流级 FIN,对端经连接级关闭感知(见载体侧 HandshakeOnlyStream)
             crypto = await NoiseHandshake.InitiatorAsync(new HandshakeOnlyStream(controlStream), identity, expected, cancellationToken);
 
-            session = new AuthenticatedSession(isInitiator: true, crypto, connection, controlStream);
+            session = new AuthenticatedSession(crypto, connection, controlStream);
             await session.InitializeInitiatorStreamsAsync(cancellationToken);
             await session.NegotiateHelloAsync(isInitiator: true, cancellationToken);
             session.StartReceivePump();
