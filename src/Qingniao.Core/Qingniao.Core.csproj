@@ -3,6 +3,8 @@
   <PropertyGroup>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <!-- M2-T6:ICodecAPI 的 COM vtable 互操作(裁定 R-M2-3,函数指针)与 GPU 纹理回读(指针 → Span 零拷贝)需要 unsafe 块 -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <!-- M2-T3:握手状态机 / 每流密钥构造缝对单元测试可见(规范向量逐字节比对、上限边界、流氓对端),与 Mesh/LinkManager/SelfCheck 同款 -->
@@ -27,6 +29,13 @@
          全覆盖,无需 R-M2-2 手写互操作。传递依赖:Vortice.DXGI / Vortice.DirectX / Vortice.Mathematics 及绑定层自身的
          COM 封送运行时 SharpGen.Runtime(2.4.2-beta,同版本线均依赖)。MIT。 -->
     <PackageReference Include="Vortice.Direct3D11" Version="3.9.0" />
+    <!-- M2-T6 Step 0 实测门(2026-12-19):Media Foundation H264 编码(MFTEnumEx / IMFActivate / IMFTransform /
+         IMFDXGIDeviceManager / IMFMediaEventGenerator)的 COM 绑定用 Vortice.MediaFoundation 3.9.0(nuget.org 最新稳定版,
+         与 Vortice.Direct3D11 同版本线)。in-box 无 Media Foundation 绑定,硬约束 #6 的 in-box 优先边界不破。
+         能力核查:MFTEnumEx、IMFActivate.ActivateObject、IMFDXGIDeviceManager、异步 MFT 事件队列(IMFMediaEventGenerator)
+         全覆盖;ICodecAPI 绑定缺失 → 裁定 R-M2-3:手写 COM vtable 互操作(CodecApiInterop)。传递依赖仅为依赖闭包内
+         已有的 Vortice.DirectX 与 SharpGen.Runtime,无新增包。MIT。 -->
+    <PackageReference Include="Vortice.MediaFoundation" Version="3.9.0" />
   </ItemGroup>
 
 </Project>
