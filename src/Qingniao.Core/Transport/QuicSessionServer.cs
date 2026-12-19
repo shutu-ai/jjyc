@@ -16,6 +16,10 @@ namespace Qingniao.Core.Transport;
 /// <para>传输安全:自签传输证书(QUIC-R1 工厂)仅承载 QUIC 传输加密,节点鉴别在 Noise_XX 握手层——响应方按
 /// <paramref name="acceptedFingerprints"/> 把关发起方指纹;拒绝时以连接级应用错误码 QNID 关闭连接并向上抛
 /// <see cref="IdentityRejectedException"/>(发起方据此得知被拒)。SessionHello 协议版本不匹配即断开。</para>
+/// <para><b>准入谓词构造(M2-T7 裁定 Option A)</b>:以 <c>Func&lt;string, bool&gt;</c> 构造时,响应方握手把「已验签的发起方
+/// 指纹是否准入会话」交给该谓词——谓词返回 false 与列表成员判定同式(QNID 关闭 + <see cref="IdentityRejectedException"/>,
+/// 无会话无通道);返回 true 即产出会话,信任决策(如 TOFU 询问)由调用方在会话确立后完成。既有列表构造的行为逐字不变。
+/// 谓词抛出异常同样不留可用连接(异常原样上抛)。</para>
 /// <para>构造即在后台启动监听(端口 0 = 临时端口,<see cref="WaitForListenAsync"/> 取实际端点);
 /// <see cref="AcceptAsync"/> 每次接受一条连接并完成握手 + 协商,任何失败都不产出可用会话。幂等可释放。</para>
 /// </summary>
@@ -24,6 +28,9 @@ public sealed class QuicSessionServer : IAsyncDisposable
 {
     private readonly NodeIdentity _identity;
     private readonly string[] _acceptedFingerprints;
+
+    /// <summary>准入谓词(与 <see cref="_acceptedFingerprints"/> 二者其一非空)。</summary>
+    private readonly Func<string, bool>? _admissionPredicate;
     private readonly X509Certificate2 _transportCertificate;
     private readonly Task<QuicListener> _listenTask;
     private QuicListener? _listener;
@@ -38,6 +45,24 @@ public sealed class QuicSessionServer : IAsyncDisposable
         _identity = identity;
         _acceptedFingerprints = [.. acceptedFingerprints.Select(
             fingerprint => NoiseFingerprint.Normalize(fingerprint, nameof(acceptedFingerprints)))];
+        _transportCertificate = QuicSessionTransport.CreateTransportCertificate();
+        _listenTask = ListenAsync(listenEndPoint);
+    }
+
+    /// <summary>
+    /// 构造(M2-T7 裁定 Option A,准入谓词):响应方握手的信任判定交给 <paramref name="admissionPredicate"/>——
+    /// 入参为已验签、已归一化的小写发起方指纹;返回 true 准入会话(信任决策由调用方随后完成),false 则与列表构造的
+    /// 拒绝同式。谓词在握手流程内被调用,须轻量且不得抛出(抛出 = 该连接 fail-closed,异常上抛给 AcceptAsync 调用方)。
+    /// 监听行为与列表构造完全一致。
+    /// </summary>
+    public QuicSessionServer(IPEndPoint listenEndPoint, NodeIdentity identity, Func<string, bool> admissionPredicate)
+    {
+        ArgumentNullException.ThrowIfNull(listenEndPoint);
+        ArgumentNullException.ThrowIfNull(identity);
+        ArgumentNullException.ThrowIfNull(admissionPredicate);
+        _identity = identity;
+        _acceptedFingerprints = [];
+        _admissionPredicate = admissionPredicate;
         _transportCertificate = QuicSessionTransport.CreateTransportCertificate();
         _listenTask = ListenAsync(listenEndPoint);
     }
@@ -96,8 +121,12 @@ public sealed class QuicSessionServer : IAsyncDisposable
         SessionCrypto crypto;
         try
         {
-            // 以非持有式包装交给握手:握手失败的 Dispose 不产生流级 FIN,拒绝信号经连接级错误码可靠送达(见 HandshakeOnlyStream)
-            crypto = await NoiseHandshake.ResponderAsync(new HandshakeOnlyStream(controlStream), _identity, _acceptedFingerprints, cancellationToken);
+            // 以非持有式包装交给握手:握手失败的 Dispose 不产生流级 FIN,拒绝信号经连接级错误码可靠送达(见 HandshakeOnlyStream)。
+            // 准入判定取构造期给定的形态:冻结列表(既有语义)或准入谓词(M2-T7 裁定 Option A,信任决策前移到调用方)
+            var handshakeStream = new HandshakeOnlyStream(controlStream);
+            crypto = _admissionPredicate is { } admissionPredicate
+                ? await NoiseHandshake.ResponderAsync(handshakeStream, _identity, admissionPredicate, cancellationToken)
+                : await NoiseHandshake.ResponderAsync(handshakeStream, _identity, _acceptedFingerprints, cancellationToken);
         }
         catch (IdentityRejectedException)
         {

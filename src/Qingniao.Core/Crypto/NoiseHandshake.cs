@@ -140,6 +140,30 @@ public static class NoiseHandshake
             new Ed25519IdentityBinding(identity, accepted), cancellationToken);
     }
 
+    /// <summary>
+    /// 响应方握手(M2-T7 裁定 Option A,准入谓词重载):<paramref name="admissionPredicate"/> 决定<b>已验签</b>的发起方指纹
+    /// 是否准入会话。返回 false 与列表重载的「指纹不在集合内」同式——抛 <see cref="IdentityRejectedException"/>
+    /// 并关闭连接(fail-closed,无会话无通道);返回 true 即确立会话,信任决策(如 TOFU 询问)由调用方在会话确立后完成。
+    /// <para>谓词只在<b>签名验证通过之后</b>被咨询(入参为已归一化的小写指纹),绝不替代验签;谓词抛出的异常原样上抛,
+    /// 传输同样被关闭,不留可用连接。</para>
+    /// </summary>
+    /// <exception cref="IdentityRejectedException"><paramref name="admissionPredicate"/> 对发起方指纹返回 false。</exception>
+    /// <exception cref="NoiseProtocolException">握手消息认证 / 结构非法、对端中途关闭、发起方签名无效。</exception>
+    public static Task<SessionCrypto> ResponderAsync(
+        Stream transport,
+        NodeIdentity identity,
+        Func<string, bool> admissionPredicate,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(identity);
+        ArgumentNullException.ThrowIfNull(admissionPredicate);
+        ValidateTransport(transport);
+        return RunAsync(
+            transport, isInitiator: false, identity.X25519StaticPrivate,
+            new Ed25519IdentityBinding(identity, admissionPredicate), cancellationToken);
+    }
+
     private static void ValidateTransport(Stream transport)
     {
         if (!transport.CanRead || !transport.CanWrite)
@@ -272,6 +296,7 @@ internal interface INoiseIdentityBinding
 /// Ed25519 身份绑定:用 <see cref="NodeIdentity"/> 的 Ed25519 seed 对「协议名 ‖ transcript hash」签名;
 /// 验证用 payload 内出示的公钥,再按指纹比对信任集合(十六进制大小写不敏感,已归一化为小写)。
 /// X25519 静态密钥为身份文件的伴生密钥,其归属由本签名锁定。
+/// <para>M2-T7 裁定 Option A:信任判定可改由准入谓词承担(见谓词构造);两种形态都只在验签通过之后才做判定。</para>
 /// </summary>
 internal sealed class Ed25519IdentityBinding : INoiseIdentityBinding
 {
@@ -284,10 +309,21 @@ internal sealed class Ed25519IdentityBinding : INoiseIdentityBinding
     private readonly NodeIdentity _identity;
     private readonly IReadOnlySet<string> _trustedFingerprints;
 
+    /// <summary>准入谓词(null = 列表成员判定,既有语义)。</summary>
+    private readonly Func<string, bool>? _admissionPredicate;
+
     internal Ed25519IdentityBinding(NodeIdentity identity, IEnumerable<string> trustedFingerprints)
     {
         _identity = identity;
         _trustedFingerprints = new HashSet<string>(trustedFingerprints, StringComparer.Ordinal);
+    }
+
+    /// <summary>准入谓词形态:验签通过后交由 <paramref name="admissionPredicate"/> 判定是否准入(信任决策前移到调用方)。</summary>
+    internal Ed25519IdentityBinding(NodeIdentity identity, Func<string, bool> admissionPredicate)
+    {
+        _identity = identity;
+        _trustedFingerprints = new HashSet<string>(StringComparer.Ordinal);
+        _admissionPredicate = admissionPredicate;
     }
 
     public byte[] CreatePayload(ReadOnlySpan<byte> transcriptHashBefore)
@@ -309,6 +345,16 @@ internal sealed class Ed25519IdentityBinding : INoiseIdentityBinding
         if (!Verify(publicKey, SignedObject(transcriptHashBefore), payload[PublicKeyLength..]))
             throw new NoiseProtocolException(
                 $"对端出示指纹 {fingerprint} 的身份签名验证失败(公钥与签名不匹配,或签名对象非本会话 transcript)。");
+
+        if (_admissionPredicate is { } isAdmitted)
+        {
+            if (isAdmitted(fingerprint))
+                return fingerprint;
+
+            throw new IdentityRejectedException(
+                $"对端指纹 {fingerprint} 未获准入(准入谓词未放行),拒绝握手并关闭连接。", fingerprint);
+        }
+
         if (_trustedFingerprints.Contains(fingerprint))
             return fingerprint;
 
