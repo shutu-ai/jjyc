@@ -3,7 +3,7 @@ using System.Runtime.CompilerServices;
 using Qingniao.Core;
 using Qingniao.LinkManager;
 using Qingniao.Mesh;
-using Qingniao.MeshDaemon;
+using Qingniao.Service;
 
 namespace Qingniao.Mesh.Tests;
 

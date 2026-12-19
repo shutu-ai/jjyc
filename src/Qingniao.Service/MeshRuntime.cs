@@ -3,7 +3,7 @@ using Qingniao.Core;
 using Qingniao.LinkManager;
 using Qingniao.Mesh;
 
-namespace Qingniao.MeshDaemon;
+namespace Qingniao.Service;
 
 /// <summary>
 /// Phase 1 守护进程组装核心:托管 yggdrasil、mDNS 通告与发现的启停,把两个发现源

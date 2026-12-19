@@ -20,7 +20,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Qingniao.Mesh\Qingniao.Mesh.csproj" />
-    <ProjectReference Include="..\..\src\Qingniao.MeshDaemon\Qingniao.MeshDaemon.csproj" />
+    <ProjectReference Include="..\..\src\Qingniao.Service\Qingniao.Service.csproj" />
   </ItemGroup>
 
 </Project>

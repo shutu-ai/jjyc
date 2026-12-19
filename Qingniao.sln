@@ -13,7 +13,7 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Qingniao.LinkManager", "src
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Qingniao.SelfCheck", "src\Qingniao.SelfCheck\Qingniao.SelfCheck.csproj", "{6C7E39E4-DEAE-4A7F-8826-AE1BE9FC0A8E}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Qingniao.MeshDaemon", "src\Qingniao.MeshDaemon\Qingniao.MeshDaemon.csproj", "{BC10D79D-9028-4B4F-BD08-24592F67A33C}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Qingniao.Service", "src\Qingniao.Service\Qingniao.Service.csproj", "{BC10D79D-9028-4B4F-BD08-24592F67A33C}"
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{0AB3BF05-4346-4AA6-1389-037BE0695223}"
 EndProject

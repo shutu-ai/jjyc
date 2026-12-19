@@ -33,7 +33,7 @@ copy <解包目录>\wintun.dll      tools\yggdrasil\
 运行守护进程(仓库根目录):
 
 ```powershell
-dotnet run --project src/Qingniao.MeshDaemon -- --config configs/sample.json
+dotnet run --project src/Qingniao.Service -- --config configs/sample.json
 ```
 
 启动后它会:
@@ -100,7 +100,7 @@ dotnet test --filter Category!=Live    # 全部单元/集成测试(Live 用例�
 
 ```powershell
 # 机器 A 与机器 B(同一 LAN,或 B 在 VPN 内时用 VpnCidrs 指向)
-dotnet run --project src/Qingniao.MeshDaemon -- --config configs/sample.json   # 管理员权限运行
+dotnet run --project src/Qingniao.Service -- --config configs/sample.json   # 管理员权限运行
 # 机器 A 的 sample.json 若走 VPN 发现:VpnCidrs = ["<B 的 VPN IPv4>/32"]
 dotnet run --project src/Qingniao.SelfCheck
 ```
@@ -185,7 +185,7 @@ src/
   Qingniao.Core/        MeshConfig 与配置持久化
   Qingniao.Mesh/        yggdrasil 子进程托管、身份密钥存储、admin socket 客户端
   Qingniao.LinkManager/ mDNS 通告/发现、CIDR 扫描、peer 注入编排
-  Qingniao.MeshDaemon/  守护进程组装(MeshRuntime + Program)
+  Qingniao.Service/     守护进程组装(MeshRuntime + Program)
   Qingniao.SelfCheck/   环境自检 CLI(五项检查)
 tests/                  对应单元/集成测试(Category=Live 为真机用例)
 configs/sample.json     示例配置
