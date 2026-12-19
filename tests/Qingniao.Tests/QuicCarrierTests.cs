@@ -137,6 +137,9 @@ public class QuicCarrierTests
     /// (I-1) 裸客户端在帧载荷中途 Abort(Write) 写侧:接收端把该帧计入丢弃统计、绝不提交截断帧
     /// (「半帧 + 优雅 FIN」与完整帧不可分辨,发送方失败路径必须中止而非优雅收场),且会话仍然存活——
     /// 中止后发出的控制消息原样抵达。
+    /// <para>**夹具纪律(抖动追查实证)**:裸客户端的每条 QuicStream 都必须「显式释放或全程持有」——
+    /// 未持有也未释放的 QuicStream 对象一旦被 GC 清理,其底层流即被对端以 Reset 终止(实测错误码 0),
+    /// 在途记录随之被丢弃,接收端的挂起读会以 QuicException 失败,污染被测语义。</para>
     /// </summary>
     [Fact]
     public async Task AbortedMidFrame_IsDroppedNotCommitted_SessionStaysAlive()
@@ -148,7 +151,8 @@ public class QuicCarrierTests
         var endPoint = await NoiseTestSupport.Within(server.WaitForListenAsync());
 
         var serverAccept = NoiseTestSupport.Within(server.AcceptAsync(CancellationToken.None));
-        var connection = await SendAbortedFrameThenControlAsync(endPoint, rogueIdentity, serverIdentity.Fingerprint);
+        var (connection, rogueControl) =
+            await SendAbortedFrameThenControlAsync(endPoint, rogueIdentity, serverIdentity.Fingerprint);
         try
         {
             var session = await serverAccept;
@@ -168,15 +172,17 @@ public class QuicCarrierTests
         }
         finally
         {
+            await rogueControl.DisposeAsync(); // 先于连接释放(测试全程持有,杜绝 GC 半途 Reset,见类注释)
             await connection.DisposeAsync();
         }
     }
 
     /// <summary>
-    /// 裸 QUIC 客户端:合规握手与协商 → 输入流声明记录 → 开帧流写「帧头 + 部分载荷」后 Abort(Write) →
-    /// 控制流再发 alive.check。返回保持开启的连接(由调用方释放),供服务端完成断言。
+    /// 裸 QUIC 客户端:合规握手与协商 → 输入流声明记录(随即优雅收尾)→ 开帧流写「帧头 + 部分载荷」后
+    /// Abort(Write) → 控制流再发 alive.check。控制流由调用方持有并在结束时释放(全程可达,见测试注释);
+    /// 输入流与帧流在写毕后于本助手内显式释放。
     /// </summary>
-    private static async Task<QuicConnection> SendAbortedFrameThenControlAsync(
+    private static async Task<(QuicConnection Connection, QuicStream Control)> SendAbortedFrameThenControlAsync(
         IPEndPoint endPoint, NodeIdentity rogueIdentity, string serverFingerprint)
     {
         var connection = await QuicConnection.ConnectAsync(new QuicClientConnectionOptions
@@ -203,12 +209,14 @@ public class QuicCarrierTests
         await WriteRogueRecordAsync(controlSend, control, ControlProtocol.CreateSessionHello().ToUtf8());
         await ReadRogueRecordAsync(controlRecv, control);
 
-        // 输入流:0 字节声明记录(合规次序:先于一切帧流)
+        // 输入流:0 字节声明记录(合规次序:先于一切帧流);写毕即优雅收尾并释放
         var input = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, CancellationToken.None);
         var inputSend = crypto.OpenStreamKey(streamKind: 1, senderStreamSeq: 0, sending: true);
         await WriteRogueRecordAsync(inputSend, input, []);
+        input.CompleteWrites();
+        await input.DisposeAsync();
 
-        // 帧流:帧头 + 8 字节部分载荷,然后中止写侧(I-1 场景)
+        // 帧流:帧头 + 8 字节部分载荷,然后中止写侧(I-1 场景);已中止的流随即释放
         var frame = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, CancellationToken.None);
         var frameSeq = (ulong)frame.Id / 4 - 2; // 与载体同式:由流 ID 推导 senderStreamSeq
         var frameSend = crypto.OpenStreamKey(streamKind: 2, senderStreamSeq: frameSeq, sending: true);
@@ -220,6 +228,7 @@ public class QuicCarrierTests
         }.Serialize());
         await WriteRogueRecordAsync(frameSend, frame, Fill(8, seed: 7));
         frame.Abort(QuicAbortDirection.Write, 0x514E_4652);
+        await frame.DisposeAsync();
 
         // 中止后再发控制消息:证明会话仍然存活
         await WriteRogueRecordAsync(controlSend, control, new ControlMessage
@@ -227,7 +236,7 @@ public class QuicCarrierTests
             Type = "alive.check",
             Body = JsonSerializer.SerializeToElement(new { ok = true }),
         }.ToUtf8());
-        return connection;
+        return (connection, control);
     }
 
     /// <summary>
