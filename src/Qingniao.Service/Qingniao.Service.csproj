@@ -6,6 +6,11 @@
     <ProjectReference Include="..\Qingniao.LinkManager\Qingniao.LinkManager.csproj" />
   </ItemGroup>
 
+  <!-- M2-T7:会话协调器的传输/助手拉起缝与管道协议内部件对单元测试可见(与 Core/Mesh/LinkManager/SelfCheck 同款) -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="Qingniao.Tests" />
+  </ItemGroup>
+
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <ImplicitUsings>enable</ImplicitUsings>
