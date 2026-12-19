@@ -1,12 +1,15 @@
 // 采集测试的共用夹具(M2-T5):WARP 软件渲染设备上的真实 NV12 测试纹理、记录型日志、可控时钟、
-// 假桌面复制会话。全部不依赖硬件 GPU、不触碰桌面;被 CaptureFakeTests、DesktopDuplicationCaptureTests
+// 假桌面复制会话、视频处理器能力探测与按需跳过的测试特性。除显式需要视频处理器的测试外都不依赖
+// 硬件 GPU,全部不触碰桌面;被 CaptureFakeTests、DesktopDuplicationCaptureTests、BgraToNv12ConverterTests
 // 与 CaptureLiveTests 共用。
 using System.Collections.Concurrent;
 using System.Runtime.Versioning;
 using Qingniao.Core.Capture;
 using Qingniao.Core.Logging;
+using SharpGen.Runtime;
 using Vortice.Direct3D;
 using Vortice.DXGI;
+using DxgiResultCode = Vortice.DXGI.ResultCode;
 using Vortice.Direct3D11;
 
 namespace Qingniao.Tests;
@@ -267,3 +270,90 @@ internal sealed class FakeDuplicationSession : IDuplicationSession
 
     private CaptureFrame NewFrame(bool keyframe) => TestFrames.Create(Width, Height, _now(), keyframe);
 }
+
+/// <summary>
+/// 本机是否有可用的视频处理器(<see cref="ID3D11VideoDevice"/>)。WARP 等软件渲染器不实现视频接口
+/// (本机实测 <c>ID3D11VideoDevice</c> → E_NOINTERFACE,带 VideoSupport 的 WARP 设备创建报
+/// DXGI_ERROR_UNSUPPORTED),因此视频转换类测试只能在硬件显示适配器上运行;没有时按原因跳过,提交门保持全绿。
+/// 探测结果进程内缓存;只在存在非软件适配器时才真正创建设备。
+/// </summary>
+[SupportedOSPlatform("windows")]
+internal static class VideoProcessorCapability
+{
+    private static readonly Lazy<string?> LazyUnavailableReason = new(Probe, LazyThreadSafetyMode.ExecutionAndPublication);
+
+    /// <summary>null 表示可用;否则为不可用的原因文本(同时用作测试的跳过原因)。</summary>
+    public static string? UnavailableReason => LazyUnavailableReason.Value;
+
+    private static string? Probe()
+    {
+        try
+        {
+            using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
+            for (uint index = 0; ; index++)
+            {
+                var result = factory.EnumAdapters1(index, out IDXGIAdapter1? adapter);
+                if (result == DxgiResultCode.NotFound)
+                {
+                    return "本机没有硬件显示适配器(仅软件渲染),D3D11 视频处理器不可用";
+                }
+
+                if (result.Failure)
+                {
+                    return $"枚举显示适配器失败:{result.ApiCode},D3D11 视频处理器不可用";
+                }
+
+                using (adapter)
+                {
+                    if (adapter!.Description1.Flags.HasFlag(AdapterFlags.Software))
+                    {
+                        continue;
+                    }
+
+                    var created = D3D11.D3D11CreateDevice(
+                        adapter,
+                        DriverType.Unknown,
+                        DesktopDuplicationSession.DeviceFlags,
+                        [FeatureLevel.Level_11_0],
+                        out ID3D11Device? device,
+                        out ID3D11DeviceContext? immediateContext);
+                    immediateContext?.Dispose();
+                    if (created.Failure || device is null)
+                    {
+                        return $"在 {adapter.Description1.Description} 上创建 D3D11 设备失败:{created.ApiCode}";
+                    }
+
+                    using (device)
+                    using (var videoDevice = device.QueryInterfaceOrNull<ID3D11VideoDevice>())
+                    {
+                        return videoDevice is null
+                            ? $"{adapter.Description1.Description} 的 D3D11 设备不提供 ID3D11VideoDevice"
+                            : null;
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            return "探测 D3D11 视频处理器失败:" + ex.Message;
+        }
+    }
+}
+
+/// <summary>
+/// 需要真实视频处理器的测试:本机没有时在发现期即以可见原因跳过(而不是失败或空过),有硬件时照常运行。
+/// 仅用于合成纹理、不触碰桌面的转换测试。
+/// </summary>
+[SupportedOSPlatform("windows")]
+internal sealed class VideoProcessorFactAttribute : FactAttribute
+{
+    public VideoProcessorFactAttribute()
+    {
+        var reason = VideoProcessorCapability.UnavailableReason;
+        if (reason is not null)
+        {
+            Skip = reason;
+        }
+    }
+}
+

@@ -12,8 +12,11 @@ namespace Qingniao.Core.Capture;
 /// 输出的 NV12 纹理直接交给编码器。
 /// </summary>
 /// <remarks>
-/// <para><b>输出色彩</b>:BT.709 矩阵、limited range(Y 16–235),输入按 RGB 全范围处理。呈现端须用互逆假设
-/// (NV12 BT.709 limited → RGB full)还原,两端一致才能色彩往返。</para>
+/// <para><b>色彩契约</b>:输入按 <b>RGB 全范围 0–255</b> 解读,输出 <b>NV12、BT.709 矩阵、有限范围 16–235</b>
+/// (Y 16–235、色度以 128 为中性)。落到驱动的是 <see cref="VideoColorSpaceValues"/> 里的具名标志位
+/// (输入 RGB_Range=全范围且 Nominal_Range=0_255;输出 Nominal_Range=16_235),文档只描述这些标志、不另行约定。
+/// 呈现端须用互逆假设(NV12 BT.709 limited → RGB full)还原,两端一致才能色彩往返;
+/// 该契约由测试套件里的合成色彩读回测试钉住。</para>
 /// <para><b>所有权</b>:借用 <c>device</c>(不释放)与其立即上下文包装器;自行 QueryInterface 并持有视频设备、视频上下文,
 /// 连同枚举器、处理器、输入视图各持一份独立引用,<see cref="Dispose"/> 逆序释放。输出视图按帧创建、转换提交完即释放;
 /// 输出纹理归调用方(由 <see cref="CaptureFrame"/> 持有)。构造中途失败时已取得的对象就地逆序释放,不外漏。</para>
@@ -37,24 +40,65 @@ internal sealed class BgraToNv12Converter : IDisposable
     /// <summary>输入(BGRA 源)纹理的绑定标志:创建视频处理器输入视图要求 RenderTarget 绑定。</summary>
     public const BindFlags SourceTextureBindFlags = BindFlags.RenderTarget;
 
-    /// <summary>输入色彩空间:RGB 全范围(0–255),BT.709 原色。</summary>
-    private static VideoProcessorColorSpace InputColorSpace => new()
+    /// <summary>
+    /// <see cref="VideoProcessorColorSpace"/> 各字段的取值,与 d3d11.h 的 <c>D3D11_VIDEO_PROCESSOR_COLOR_SPACE</c>
+    /// 位域逐位对应:Usage 位 0、RGB_Range 位 1、YCbCr_Matrix 位 2、YCbCr_xvYCC 位 3、Nominal_Range 位 4–5。
+    /// 每个取值的含义只在这里写一次;<see cref="InputColorSpace"/>、<see cref="OutputColorSpace"/> 与测试都引用这些名字。
+    /// </summary>
+    internal static class VideoColorSpaceValues
     {
-        Usage = 0,
-        RGB_Range = 0,
-        YCbCr_Matrix = 1,
-        YCbCr_xvYCC = 0,
-        Nominal_Range = 1,
+        /// <summary>Usage(位 0):0 = 回放(D3D11_VIDEO_PROCESSOR_USAGE_PLAYBACK)。</summary>
+        internal const uint UsagePlayback = 0;
+
+        /// <summary>RGB_Range(位 1),仅对 RGB 输入有意义:0 = 全范围 0–255。</summary>
+        internal const uint RgbFullRange0To255 = 0;
+
+        /// <summary>RGB_Range(位 1):1 = 有限范围 16–235(本转换器不用:桌面图像是全范围 RGB)。</summary>
+        internal const uint RgbLimitedRange16To235 = 1;
+
+        /// <summary>YCbCr_Matrix(位 2):0 = BT.601。</summary>
+        internal const uint MatrixBt601 = 0;
+
+        /// <summary>YCbCr_Matrix(位 2):1 = BT.709。</summary>
+        internal const uint MatrixBt709 = 1;
+
+        /// <summary>YCbCr_xvYCC(位 3):0 = 常规 YCbCr(非 xvYCC 扩展色域)。</summary>
+        internal const uint XvYccDisabled = 0;
+
+        /// <summary>Nominal_Range(位 4–5)= D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_UNDEFINED:0 = 未定义,留给驱动推断。</summary>
+        internal const uint NominalRangeUndefined = 0;
+
+        /// <summary>Nominal_Range(位 4–5)= D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235:1 = 有限范围 16–235。</summary>
+        internal const uint NominalRange16To235 = 1;
+
+        /// <summary>Nominal_Range(位 4–5)= D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255:2 = 全范围 0–255。</summary>
+        internal const uint NominalRange0To255 = 2;
+    }
+
+    /// <summary>
+    /// 输入色彩空间:RGB 全范围 0–255、BT.709 原色。两个范围位同指全范围——RGB_Range = 全范围且
+    /// Nominal_Range = 0_255——不给驱动留下把输入按 16–235 解读的余地。
+    /// </summary>
+    internal static readonly VideoProcessorColorSpace InputColorSpace = new()
+    {
+        Usage = VideoColorSpaceValues.UsagePlayback,
+        RGB_Range = VideoColorSpaceValues.RgbFullRange0To255,
+        YCbCr_Matrix = VideoColorSpaceValues.MatrixBt709,
+        YCbCr_xvYCC = VideoColorSpaceValues.XvYccDisabled,
+        Nominal_Range = VideoColorSpaceValues.NominalRange0To255,
     };
 
-    /// <summary>输出色彩空间:YCbCr limited range(16–235),BT.709。</summary>
-    private static VideoProcessorColorSpace OutputColorSpace => new()
+    /// <summary>
+    /// 输出色彩空间:YCbCr、BT.709、有限范围 16–235。Nominal_Range = 16_235 显式给出,不留给驱动推断;
+    /// RGB_Range 对 YCbCr 输出没有意义,保持 0。
+    /// </summary>
+    internal static readonly VideoProcessorColorSpace OutputColorSpace = new()
     {
-        Usage = 0,
-        RGB_Range = 0,
-        YCbCr_Matrix = 1,
-        YCbCr_xvYCC = 0,
-        Nominal_Range = 0,
+        Usage = VideoColorSpaceValues.UsagePlayback,
+        RGB_Range = VideoColorSpaceValues.RgbFullRange0To255,
+        YCbCr_Matrix = VideoColorSpaceValues.MatrixBt709,
+        YCbCr_xvYCC = VideoColorSpaceValues.XvYccDisabled,
+        Nominal_Range = VideoColorSpaceValues.NominalRange16To235,
     };
 
     private readonly ID3D11Device _device;

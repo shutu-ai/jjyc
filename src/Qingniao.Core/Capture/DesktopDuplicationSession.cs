@@ -48,7 +48,8 @@ internal interface IDuplicationSession : IDisposable
 [SupportedOSPlatform("windows")]
 internal sealed class DesktopDuplicationSession : IDuplicationSession
 {
-    private const DeviceCreationFlags DeviceFlags = DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport;
+    /// <summary>D3D11 设备创建标志:BgraSupport 供 BGRA 纹理,VideoSupport 供视频处理器与硬件编码器。</summary>
+    internal const DeviceCreationFlags DeviceFlags = DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport;
     private const int RawRectSize = 16;
     private const int MaxDirtyRectEntries = 1 << 16;
 
