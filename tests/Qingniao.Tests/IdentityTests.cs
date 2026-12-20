@@ -7,7 +7,7 @@ namespace Qingniao.Tests;
 
 /// <summary>
 /// 节点身份存储(IdentityStore / NodeIdentity)单元测试(M2-T2 Step 1)。全部离线,真实文件 I/O:
-/// 容器格式 [ASCII "QNGIDENT1" 魔数][32B Ed25519 seed][32B X25519 静态私钥];
+/// 容器格式(T2 审查裁定):恰好 105 字节 = [ASCII "QNGIDENT1" 魔数 9B][32B Ed25519 seed][32B X25519 静态私钥][32B SHA-256 完整性标签];
 /// fail-closed(损坏绝不重生成);ACL 与 T1 yggdrasil 密钥一致(禁继承,SYSTEM/Administrators/当前用户 FullControl)。
 /// </summary>
 public class IdentityTests
@@ -21,7 +21,7 @@ public class IdentityTests
 
     private static string KeyPathOf(string dir) => Path.Combine(dir, "app-identity.keys");
 
-    // 1. 首启创建:容器文件按简报格式落盘(魔数 + 恰好 73 字节);字段长度 32/32/32;
+    // 1. 首启创建:容器文件按裁定格式落盘(魔数 + 恰好 105 字节,末尾含 32B SHA-256 完整性标签);字段长度 32/32/32;
     //    指纹 = SHA-256(Ed25519PublicKey) 前 16 个 hex 字符(小写)。
     [Fact]
     public void FirstStart_CreatesContainerFile_WithBriefFormatAndFingerprintFormula()

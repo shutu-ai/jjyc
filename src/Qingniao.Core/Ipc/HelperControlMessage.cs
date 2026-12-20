@@ -25,8 +25,8 @@ public static class HelperMessageTypes
 /// 服务 ↔ 会话助手管道上的控制消息(M2-T7):一条 UTF-8 JSON 行,
 /// 线上形状 <c>{"type":"&lt;类型名&gt;", …其余顶层字段即消息体}</c>(紧凑、无换行,行尾 <c>\n</c> 由编解码器补)。
 /// <para>与查看端控制流的 <see cref="Transport.ControlMessage"/>(<c>{Type, Body}</c> 嵌套信封)是两种线上格式,
-/// 经 <see cref="ToControlMessage"/> / <see cref="FromControlMessage"/> 互转:助手上行、服务不消费的控制行原样转给查看端,
-/// 查看→助手方向反之。</para>
+/// 助手上行经 <see cref="ToControlMessage"/> 单向转换:服务不消费的控制行原样转给查看端
+/// (M2 无查看端上行控制消息,查看→助手方向不经本类型转换)。</para>
 /// <para>fail-closed:非 JSON 对象、缺 type、type 为空或非字符串、JSON 之后有尾随内容,一律 <see cref="FormatException"/>,
 /// 不产出半成品消息。</para>
 /// </summary>
@@ -78,9 +78,6 @@ public sealed record HelperControlMessage
 
     /// <summary>转为查看端控制流信封(Type 相同,Body = 消息体)。</summary>
     public ControlMessage ToControlMessage() => new() { Type = Type, Body = Body };
-
-    /// <summary>由查看端控制流信封得到管道控制消息(Type 相同,Body = 消息体)。</summary>
-    public static HelperControlMessage FromControlMessage(ControlMessage message) => new() { Type = message.Type, Body = message.Body };
 
     private static HelperControlMessage ParseCore(ReadOnlyMemory<byte> utf8, string? forcedType, string errorPrefix)
     {
