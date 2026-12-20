@@ -70,6 +70,8 @@ internal sealed class HelperPipeTestClient : IAsyncDisposable
         _codec.WriteFrameAsync(header, h264Nals, cancellationToken);
 
     public ValueTask DisposeAsync() => _pipe.DisposeAsync();
+
+    public void Dispose() => _pipe.Dispose();
 }
 
 /// <summary>

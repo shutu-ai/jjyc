@@ -185,7 +185,7 @@ src/
   Qingniao.Core/        MeshConfig 与配置持久化
   Qingniao.Mesh/        yggdrasil 子进程托管、身份密钥存储、admin socket 客户端
   Qingniao.LinkManager/ mDNS 通告/发现、CIDR 扫描、peer 注入编排
-  Qingniao.Service/     守护进程组装(MeshRuntime + Program)
+  Qingniao.Service/     被控端服务:组网守护(MeshRuntime)+ 会话调度 / 信任决策 / 助手管道(Session、Ipc)
   Qingniao.SelfCheck/   环境自检 CLI(五项检查)
 tests/                  对应单元/集成测试(Category=Live 为真机用例)
 configs/sample.json     示例配置

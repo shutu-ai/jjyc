@@ -1,8 +1,15 @@
-﻿using System.Text;
+﻿using System.Net;
+using System.Runtime.Versioning;
+using System.Text;
 using Qingniao.Core;
+using Qingniao.Core.Identity;
+using Qingniao.Core.Logging;
+using Qingniao.Core.Transport;
 using Qingniao.LinkManager;
 using Qingniao.Mesh;
 using Qingniao.Service;
+using Qingniao.Service.Ipc;
+using Qingniao.Service.Session;
 
 try
 {
@@ -13,47 +20,29 @@ catch
     // 控制台编码设置失败(如重定向环境不支持)时忽略,继续运行。
 }
 
-var configPath = "configs/sample.json";
-var scanIntervalSeconds = 30;
-for (var i = 0; i < args.Length; i++)
+ServiceLaunchOptions launch;
+try
 {
-    switch (args[i])
-    {
-        case "--config":
-            if (i + 1 >= args.Length)
-            {
-                Console.Error.WriteLine("错误: --config 需要一个路径参数");
-                return 2;
-            }
+    launch = ServiceCommandLine.Parse(args);
+}
+catch (CommandLineException ex)
+{
+    Console.Error.WriteLine(ex.Message);
+    return CommandLineException.ProcessExitCode;
+}
 
-            configPath = args[++i];
-            break;
-        case "--scan-interval":
-            if (i + 1 >= args.Length)
-            {
-                Console.Error.WriteLine("错误: --scan-interval 需要一个秒数参数");
-                return 2;
-            }
-
-            if (!int.TryParse(args[++i], out scanIntervalSeconds) || scanIntervalSeconds < 1)
-            {
-                Console.Error.WriteLine("错误: --scan-interval 需要 ≥1 的整数(秒)");
-                return 2;
-            }
-
-            break;
-        default:
-            Console.Error.WriteLine(
-                $"错误: 无法识别的参数 \"{args[i]}\"(支持 --config <path> 与 --scan-interval <sec>)");
-            return 2;
-    }
+if (launch.RunAsService)
+{
+    // M3:安装为 Windows 服务时在此接入 SCM;M2 仅预留开关,传入即明确退出(fail-closed,不假装成服务)
+    Console.Error.WriteLine("错误: --service 尚未实现(M3 安装为 Windows 服务);当前仅支持控制台形态,请去掉 --service 运行");
+    return CommandLineException.ProcessExitCode;
 }
 
 // 缺文件回落默认配置;文件存在但非法时报错退出(与 SelfCheck 同口径)
 MeshConfig config;
 try
 {
-    config = ConfigStore.LoadOrDefault(configPath);
+    config = ConfigStore.LoadOrDefault(launch.ConfigPath);
 }
 catch (ConfigException ex)
 {
@@ -84,6 +73,37 @@ catch (ArgumentException ex)
     Console.Error.WriteLine($"[qng] 启动失败: {ex.Message}");
     return 2; // 参数或配置非法(与配置加载同一口径)
 }
+
+// M2-T2:应用层节点身份(Ed25519 + X25519,会话握手的双方认证用)与 yggdrasil 密钥同在 identityDir 的严格 ACL 之内;
+// 损坏同样 fail-closed,绝不静默重生成(换了身份就等于换了一台设备)。
+NodeIdentity nodeIdentity;
+try
+{
+    nodeIdentity = new IdentityStore(config.IdentityDir).GetOrCreate();
+}
+catch (Exception ex) when (ex is IdentityCorruptException or IdentityStoreException)
+{
+    Console.Error.WriteLine($"[qng] 节点身份不可用,拒绝启动(绝不自动重生成): {ex.Message}");
+    return 1;
+}
+
+// M2-T7:信任设备列表——默认落在身份目录内(只有 SYSTEM / Administrators / 服务账户可写;标准用户进程不能自我受信)。
+// 文件损坏即拒绝启动:信任列表不可信时不得「当作全部未知」继续提供远程会话。
+var trustListPath = launch.TrustListPath ?? Path.Combine(config.IdentityDir, "trust-list.json");
+TrustList trustList;
+try
+{
+    trustList = new TrustList(trustListPath);
+}
+catch (TrustListException ex)
+{
+    Console.Error.WriteLine($"[qng] 信任列表不可用,拒绝启动: {ex.Message}");
+    return 2;
+}
+
+var helperExePath = launch.HelperExePath ?? Path.Combine(AppContext.BaseDirectory, "Qingniao.SessionHelper.exe");
+var log = Log.ForComponent("service");
+
 await using var host = new YggdrasilHost(config, identity: identity);
 using var admin = new AdminSocketClient(port: config.AdminPort);
 var orchestrator = new LinkOrchestrator(admin);
@@ -105,9 +125,24 @@ host.Exited += (_, e) =>
     Console.Error.WriteLine(line);
 };
 
+// ------------------------------------------------ M2-T7 会话:被控端接受查看端的加密会话(QUIC + Noise)
+// 准入谓词(裁定 Option A):拒绝名单在握手层即被拒(无会话无通道);受信与未知设备完成握手,未知者由协调器
+// 经控制消息 TrustPrompt 询问本机用户(控制台 Y/N,60 秒默认拒绝;M3 换托盘)。
+// 监听 [::](Yggdrasil overlay 地址是 IPv6);--listen 可改。
+var sessionEndPoint = new IPEndPoint(launch.ListenAddress ?? IPAddress.IPv6Any, config.SessionPort);
+await using var sessionServer = new QuicSessionServer(
+    sessionEndPoint, nodeIdentity, fingerprint => trustList.Classify(fingerprint) != TrustState.Denied);
+await using var coordinator = new SessionCoordinator(
+    new SessionCoordinatorOptions(),
+    new QuicSessionAcceptor(sessionServer),
+    trustList,
+    ConsoleTrustPrompt.AskAsync,
+    HelperEndpoints.Launching(new HelperEndpointOptions { HelperExePath = helperExePath }, log),
+    log);
+
 Console.WriteLine(
-    $"[qng] 启动:mesh={config.MeshPort} admin={config.AdminPort} " +
-    $"配置={configPath} 扫描间隔={scanIntervalSeconds}s 节点名={Environment.MachineName}");
+    $"[qng] 启动:mesh={config.MeshPort} admin={config.AdminPort} session={config.SessionPort} " +
+    $"配置={launch.ConfigPath} 扫描间隔={launch.ScanIntervalSeconds}s 节点名={Environment.MachineName}");
 if (config.AllowedPublicKeys.Count == 0) // T3 安全审计 S1:裸网模式必须对操作者显式可见
 {
     Console.Error.WriteLine(
@@ -141,17 +176,60 @@ if (host.SelfKey is { } selfKey) // P0-1:身份就绪提示(只显示公钥前 1
     Console.WriteLine($"[qng] 身份密钥: {identity.FilePath}(公钥 {keyPrefix}…)");
 }
 
-// ------------------------------------------------ 周期扫描循环:立即一轮,再按间隔循环(Ctrl+C 优雅停止)
+// 指纹是公开标识:查看端连接前须与被控端操作者核对;未受信设备首次连接时本控制台会询问。
+Console.WriteLine(
+    $"[qng] 本机指纹: {nodeIdentity.Fingerprint}(查看端须核对此指纹;未受信设备首次连接时在此询问 Y/N)");
+Console.WriteLine(
+    $"[qng] 信任列表: {trustListPath}(受信 {trustList.Trusted.Count} 台,拒绝 {trustList.Denied.Count} 台);助手程序: {helperExePath}");
+
+// ------------------------------------------------ 并行运行:周期扫描循环 + 会话调度,任一故障即整体停止
+var exitCode = 0;
+var coordinatorTask = coordinator.RunAsync(cts.Token); // 监听失败等致命故障使该任务带异常结束
+var scanLoop = RunScanLoopAsync(runtime, TimeSpan.FromSeconds(launch.ScanIntervalSeconds), cts.Token);
+if (await Task.WhenAny(coordinatorTask, scanLoop) == coordinatorTask)
+{
+    try
+    {
+        await coordinatorTask; // 取令牌后正常返回;否则是监听 / 接受层面的致命故障
+    }
+    catch (OperationCanceledException) when (cts.IsCancellationRequested)
+    {
+        // 正常停止
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"[qng] 会话调度故障,服务退出(fail-closed): {ex.Message}");
+        exitCode = 1;
+        cts.Cancel(); // 带停扫描循环与在途会话
+    }
+}
+
 try
 {
-    using var timer = new PeriodicTimer(TimeSpan.FromSeconds(scanIntervalSeconds));
-    do
+    await scanLoop;
+}
+catch (OperationCanceledException) when (cts.IsCancellationRequested)
+{
+    // 等待下一个周期时收到 Ctrl+C
+}
+
+Console.WriteLine("[qng] 正在停止…");
+await coordinator.DisposeAsync(); // 活动会话以 shutdown 收尾:助手收到 SessionEnded 后被回收
+await runtime.StopAsync();
+Console.WriteLine("[qng] 已退出");
+return exitCode;
+
+// ------------------------------------------------ 周期扫描循环:立即一轮,再按间隔循环(Ctrl+C 优雅停止)
+static async Task RunScanLoopAsync(MeshRuntime runtime, TimeSpan interval, CancellationToken cancellationToken)
+{
+    using var timer = new PeriodicTimer(interval);
+    while (true)
     {
         try
         {
-            await runtime.RunVpnScanCycleAsync(cts.Token);
+            await runtime.RunVpnScanCycleAsync(cancellationToken);
         }
-        catch (OperationCanceledException) when (cts.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             break;
         }
@@ -160,15 +238,24 @@ try
             // 单轮扫描失败(如网段配置非法)不杀守护进程,下一轮再试
             Console.Error.WriteLine($"[qng] VPN 扫描轮失败: {ex.Message}");
         }
+
+        try
+        {
+            if (!await timer.WaitForNextTickAsync(cancellationToken))
+                break;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            break; // 等待下一个周期时收到 Ctrl+C
+        }
     }
-    while (await timer.WaitForNextTickAsync(cts.Token));
-}
-catch (OperationCanceledException) when (cts.IsCancellationRequested)
-{
-    // 等待下一个周期时收到 Ctrl+C
 }
 
-Console.WriteLine("[qng] 正在停止…");
-await runtime.StopAsync();
-Console.WriteLine("[qng] 已退出");
-return 0;
+// 组合根触碰 Windows 专用的 QUIC 载体 / 命名管道 / WTS API:顶层语句生成的 Program 类在此以 partial 声明补上类级平台标注
+// (与 T4/T5 的类级标注先例一致;不做程序集级标注——那会把本程序集里的平台中立类型也一并标成 Windows 专用,
+// 其消费方随之全部报 CA1416)。
+/// <summary>被控端服务进程的组合根(M2-T7):组网守护 + 会话调度并行运行。</summary>
+[SupportedOSPlatform("windows")]
+internal partial class Program
+{
+}
