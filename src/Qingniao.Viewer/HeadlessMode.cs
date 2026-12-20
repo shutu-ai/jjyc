@@ -7,7 +7,7 @@ namespace Qingniao.Viewer;
 /// 无窗复测(M2-T10 Step 4 的命令行入口):解析参数 → 取查看端身份 → 解析目标 → <see cref="HeadlessViewRunner"/> 跑一段会话 →
 /// 把 M2-L 的各列测得值打到标准输出。不建任何窗口、不呈现,解出的帧计数后即释放——所以「呈现 fps」这一列在无窗模式里是
 /// <b>解码帧率</b>;真正的呈现帧率以 WPF 窗口状态条为准。
-/// <para>Ctrl+C 提前结束:会话以取消收场,已测得的部分照常输出,退出码 1。</para>
+/// <para>Ctrl+C 提前结束:运行以 <see cref="OperationCanceledException"/> 收场、不出测量结果(半截会话不是一次测量),退出码 1。</para>
 /// </summary>
 internal static class HeadlessMode
 {
@@ -50,7 +50,7 @@ internal static class HeadlessMode
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {
-            Console.Error.WriteLine("无窗复测:已取消(Ctrl+C)。");
+            Console.Error.WriteLine("无窗复测:已取消(Ctrl+C);本次未跑满时长,不出测量结果。");
             return 1;
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)

@@ -117,6 +117,7 @@ public sealed class E2ELiveTests
                 HelperExitTimeout);
 
             // ---- 会话二:重连成功(Review Focus 3:回到可再连状态)
+            // afterIndex = 此刻已见到的跃迁数(跃迁序号按跃迁计、从 0 起):只认会话二的跃迁,会话一的不算
             transitionsBefore = service.Transitions.Count;
             var second = await HeadlessViewRunner.RunAsync(
                 SessionOptions(environment, startup.Fingerprint, remote, SecondSessionDuration),

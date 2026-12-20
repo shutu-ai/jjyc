@@ -16,7 +16,11 @@ namespace Qingniao.Tests;
 /// <summary>服务启动横幅:本机 overlay 地址、应用指纹、助手程序路径。</summary>
 internal sealed record ServiceStartupInfo(IPAddress OverlayAddress, string Fingerprint, string HelperPath);
 
-/// <summary>一次会话状态跃迁(来自服务日志的 <c>[session] 状态:前 → 后</c> 行),<paramref name="Index"/> 为它在日志里的序号。</summary>
+/// <summary>
+/// 一次会话状态跃迁(来自服务日志的 <c>[session] 状态:前 → 后</c> 行)。<paramref name="Index"/> 是它的<b>跃迁序号</b>:
+/// 按跃迁计数(不按日志行计)、从 0 起,等于它此后在 <see cref="LiveServiceProcess.Transitions"/> 里的位置——
+/// 「此刻已见到的跃迁数」因此恰好是下一条跃迁的序号。
+/// </summary>
 internal sealed record ServiceStateTransition(int Index, SessionState From, SessionState To);
 
 /// <summary>解析 Qingniao.Service 的控制台输出(格式以 Service 的 Program.cs 与 SessionCoordinator 的日志为准)。</summary>
@@ -57,8 +61,8 @@ internal static class ServiceOutput
         return match.Success ? match.Groups[1].Value : null;
     }
 
-    /// <summary>读一行会话状态跃迁日志;不是跃迁行或状态名未知返回 null。</summary>
-    public static ServiceStateTransition? ReadStateTransition(string line, int index)
+    /// <summary>读一行会话状态跃迁日志(序号留给收集方按跃迁赋予,这里恒为 0);不是跃迁行或状态名未知返回 null。</summary>
+    public static ServiceStateTransition? ReadStateTransition(string line)
     {
         var match = StateTransitionLine.Match(line);
         if (!match.Success
@@ -68,7 +72,7 @@ internal static class ServiceOutput
             return null;
         }
 
-        return new ServiceStateTransition(index, from, to);
+        return new ServiceStateTransition(0, from, to);
     }
 
     /// <summary>读助手拉起日志里的进程号(服务形态与 dev 降级两种措辞);不是这一行返回 null。</summary>
@@ -114,11 +118,27 @@ internal sealed class LiveServiceProcess : IAsyncDisposable
 
     private int _stopped;
 
+    private readonly bool _detached;
+
     private LiveServiceProcess(Process process, int id)
     {
         _process = process;
         Id = id;
     }
+
+    private LiveServiceProcess()
+    {
+        _detached = true;
+    }
+
+    /// <summary>
+    /// 不挂进程的实例(仅测试用):用 <see cref="AppendLine"/> 把日志行喂进来,验证跃迁等待的逻辑;
+    /// 没有进程可退出,永远视作「仍在运行」。
+    /// </summary>
+    internal static LiveServiceProcess Detached() => new();
+
+    /// <summary>喂入一行服务输出(与读流收到一行等效);返回后等待者会被唤醒。仅 <see cref="Detached"/> 实例用。</summary>
+    internal void AppendLine(string line) => Append(line);
 
     /// <summary>启动服务进程并立即返回;就绪与否由 <see cref="WaitForStartupAsync"/> 判定。</summary>
     public static LiveServiceProcess Start(E2EEnvironment environment)
@@ -182,9 +202,14 @@ internal sealed class LiveServiceProcess : IAsyncDisposable
     {
         get
         {
+            if (_process is null)
+            {
+                return !_detached; // 已停止的实例:进程确已退出;不挂进程的测试实例:视作仍在运行
+            }
+
             try
             {
-                return _process?.HasExited ?? true;
+                return _process.HasExited;
             }
             catch (InvalidOperationException)
             {
@@ -212,8 +237,9 @@ internal sealed class LiveServiceProcess : IAsyncDisposable
     /// <summary>已收到的日志行快照(stdout 与 stderr 按到达序混排)。</summary>
     public IReadOnlyList<string> Lines => _lines.ToArray();
 
-    /// <summary>已观察到的会话状态跃迁,按日志序。</summary>
-    public IReadOnlyList<ServiceStateTransition> Transitions => _transitions.ToArray();
+    /// <summary>已观察到的会话状态跃迁,按跃迁序号(= 到达序)排列。</summary>
+    public IReadOnlyList<ServiceStateTransition> Transitions =>
+        _transitions.ToArray().OrderBy(transition => transition.Index).ToArray();
 
     /// <summary>等待启动横幅与监听就绪:overlay 地址、指纹、助手路径、会话调度已就绪。服务中途退出即抛(带输出尾迹)。</summary>
     public async Task<ServiceStartupInfo> WaitForStartupAsync(TimeSpan timeout)
@@ -240,10 +266,14 @@ internal sealed class LiveServiceProcess : IAsyncDisposable
             ServiceOutput.ReadHelperPath(helperLine)!);
     }
 
-    /// <summary>等待序号不早于 <paramref name="afterIndex"/> 的「跃迁到 <paramref name="to"/>」(带上限;超时抛 TimeoutException)。</summary>
+    /// <summary>
+    /// 等「此后的」跃迁到 <paramref name="to"/>:<paramref name="afterIndex"/> 传此刻已见到的跃迁数(= <see cref="Transitions"/> 的 Count)
+    /// 或某条跃迁的序号,只有序号不早于它的跃迁才算——此前(例如上一个会话)的同名跃迁不会被当成本次的。
+    /// 带上限;到期抛 TimeoutException。
+    /// </summary>
     public Task<ServiceStateTransition> WaitForStateAsync(SessionState to, int afterIndex, TimeSpan timeout) =>
         WaitForAsync(
-            () => _transitions.FirstOrDefault(transition => transition.Index >= afterIndex && transition.To == to),
+            () => Transitions.FirstOrDefault(transition => transition.Index >= afterIndex && transition.To == to),
             $"状态跃迁到 {to}(序号 ≥ {afterIndex};当前已见到 {DescribeTransitions()})",
             timeout);
 
@@ -371,7 +401,7 @@ internal sealed class LiveServiceProcess : IAsyncDisposable
     public async ValueTask DisposeAsync() => await StopAsync();
 
     private string DescribeTransitions() =>
-        _transitions.IsEmpty ? "尚无跃迁" : string.Join(" → ", _transitions.Select(transition => transition.To));
+        _transitions.IsEmpty ? "尚无跃迁" : string.Join(" → ", Transitions.Select(transition => transition.To));
 
     private void EnsureRunningOrThrow()
     {
@@ -416,9 +446,11 @@ internal sealed class LiveServiceProcess : IAsyncDisposable
             _lines.Enqueue(line);
         }
 
-        if (ServiceOutput.ReadStateTransition(line, Interlocked.Increment(ref _transitionCount) - 1) is { } transition)
+        if (ServiceOutput.ReadStateTransition(line) is { } transition)
         {
-            _transitions.Enqueue(transition);
+            // 序号按跃迁计(不按日志行计):第 n 条跃迁的 Index = n,等于它在 Transitions 里的位置。
+            // (审查修复波 I-1:此前取日志行号,「此后的跃迁」会被上一个会话里行号更大的同名跃迁满足。)
+            _transitions.Enqueue(transition with { Index = Interlocked.Increment(ref _transitionCount) - 1 });
         }
 
         SignalAll();

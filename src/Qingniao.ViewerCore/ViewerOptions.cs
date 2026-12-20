@@ -102,7 +102,10 @@ public readonly record struct HeadlessResult(LatencyStats Latency, int FramesPre
     /// <summary>会话结束原因(远端原因原样;本端的见 <see cref="ViewSessionEndReasons"/>)。</summary>
     public string SessionEndReason { get; init; } = string.Empty;
 
-    /// <summary>会话跑满了要求的时长、由调用方收场(不是远端结束或故障)。</summary>
+    /// <summary>
+    /// 会话跑满了要求的时长、由运行器收场(不是远端结束或故障)。成立的前提:<see cref="HeadlessViewRunner"/> 只在时长用尽后
+    /// 才让会话以 <c>cancelled</c> 收场——调用方自己取消(含中途的 Ctrl+C)时运行器不返回结果而抛 <see cref="OperationCanceledException"/>。
+    /// </summary>
     public bool CompletedDuration => SessionEndReason == ViewSessionEndReasons.Cancelled;
 
     /// <summary>呈现帧率 = 帧数 ÷ 实际时长。</summary>

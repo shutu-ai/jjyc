@@ -28,6 +28,8 @@ public sealed class E2ESupportTests
 
     private const string TrustPromptLine = "2026-12-20 13:40:02.000 [WARN] [service] [session] 未知设备请求连接:指纹 fedcba9876543210,等待本机用户决定(60 秒内无应答视为拒绝)。";
 
+    private static readonly TimeSpan Short = TimeSpan.FromSeconds(5);
+
     private const string SessionEndLine = "2026-12-20 13:40:09.000 [INFO] [service] [session] 会话结束:指纹 0123456789abcdef,原因 viewerClosed(查看端关闭)。";
 
     // ---------------------------------------------------------------- 启动横幅
@@ -70,18 +72,16 @@ public sealed class E2ESupportTests
     // ---------------------------------------------------------------- 状态跃迁与助手进程号
 
     [Fact]
-    public void ReadStateTransition_ParsesBothStates_AndCarriesTheLogIndex()
+    public void ReadStateTransition_ParsesBothStates_AndLeavesTheOrderingToTheCollector()
     {
-        var transition = ServiceOutput.ReadStateTransition(TransitionLine, 7);
-
-        Assert.NotNull(transition);
-        Assert.Equal(new ServiceStateTransition(7, SessionState.Idle, SessionState.Authenticating), transition);
+        // 序号不取自日志行:解析恒给 0,由收集方按跃迁计数赋予(见 WaitForState_AfterTheTransitionsSeenSoFar_…)
+        Assert.Equal(new ServiceStateTransition(0, SessionState.Idle, SessionState.Authenticating), ServiceOutput.ReadStateTransition(TransitionLine));
         Assert.Equal(
-            new ServiceStateTransition(8, SessionState.Authenticating, SessionState.Active),
-            ServiceOutput.ReadStateTransition("… [session] 状态:Authenticating → Active(指纹 0123456789abcdef)", 8));
+            new ServiceStateTransition(0, SessionState.Authenticating, SessionState.Active),
+            ServiceOutput.ReadStateTransition("… [session] 状态:Authenticating → Active(指纹 0123456789abcdef)"));
         Assert.Equal(
-            new ServiceStateTransition(9, SessionState.Active, SessionState.Idle),
-            ServiceOutput.ReadStateTransition("… [session] 状态:Active → Idle(指纹 0123456789abcdef)", 9));
+            new ServiceStateTransition(0, SessionState.Active, SessionState.Idle),
+            ServiceOutput.ReadStateTransition("… [session] 状态:Active → Idle(指纹 0123456789abcdef)"));
     }
 
     [Theory]
@@ -91,7 +91,7 @@ public sealed class E2ESupportTests
     [InlineData("… [session] 状态:Somewhere → Idle")]
     public void ReadStateTransition_IgnoresNonTransitionLines(string line)
     {
-        Assert.Null(ServiceOutput.ReadStateTransition(line, 0));
+        Assert.Null(ServiceOutput.ReadStateTransition(line));
     }
 
     [Fact]
@@ -101,6 +101,40 @@ public sealed class E2ESupportTests
         Assert.Equal(77, ServiceOutput.ReadHelperPid(ServiceFormLaunchLine));
         Assert.Null(ServiceOutput.ReadHelperPid(TransitionLine)); // 跃迁行里的「指纹」不是进程号
         Assert.Null(ServiceOutput.ReadHelperPid(HelperPathLine));
+    }
+
+    // ---------------------------------------------------------------- 跃迁等待:afterIndex 的语义
+
+    /// <summary>
+    /// afterIndex = 「此刻之前已见到的跃迁数」:跃迁序号按跃迁计(不按日志行计)、从 0 起,恰好等于下一条跃迁的序号,
+    /// 所以等待只认此后到达的跃迁——会话二开始后等的 Active,不能被会话一的那条满足。
+    /// 等待的首次探测是同步的:返回的任务一出来就已完成,说明它被此前的跃迁满足了。
+    /// </summary>
+    [Fact]
+    public async Task WaitForState_AfterTheTransitionsSeenSoFar_IgnoresEarlierOnes_AndReturnsTheLaterOne()
+    {
+        var service = LiveServiceProcess.Detached();
+        service.AppendLine(ReadyLine);
+        service.AppendLine("… [session] 状态:Idle → Authenticating(指纹 0123456789abcdef)");
+        service.AppendLine(SessionEndLine);
+        service.AppendLine("… [session] 状态:Authenticating → Active(指纹 0123456789abcdef)");
+        service.AppendLine("[qng] 跳过自身节点 mDNS 候选 PC (10.0.0.1)");
+        service.AppendLine("… [session] 状态:Active → Idle(指纹 0123456789abcdef)");
+        Assert.Equal(new[] { 0, 1, 2 }, service.Transitions.Select(transition => transition.Index)); // 夹在普通日志行之间也按跃迁计数
+
+        var transitionsBefore = service.Transitions.Count; // 端到端用例里的写法:会话二开始前已见到的跃迁数
+        var pendingActive = service.WaitForStateAsync(SessionState.Active, transitionsBefore, Short);
+        Assert.False(pendingActive.IsCompleted); // 会话一的 Active(序号 1)在「此刻之前」:不得满足
+
+        service.AppendLine("… [session] 状态:Idle → Authenticating(指纹 0123456789abcdef)");
+        service.AppendLine("… [session] 状态:Authenticating → Active(指纹 0123456789abcdef)");
+        var activeAgain = await pendingActive;
+
+        Assert.Equal(new ServiceStateTransition(4, SessionState.Authenticating, SessionState.Active), activeAgain);
+        var pendingIdle = service.WaitForStateAsync(SessionState.Idle, activeAgain.Index, Short);
+        Assert.False(pendingIdle.IsCompleted); // 会话一的 Idle(序号 2)不在这条 Active 之后:不算
+        service.AppendLine("… [session] 状态:Active → Idle(指纹 0123456789abcdef)");
+        Assert.Equal(5, (await pendingIdle).Index);
     }
 
     // ---------------------------------------------------------------- 临时环境

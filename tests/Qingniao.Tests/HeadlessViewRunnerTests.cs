@@ -19,6 +19,9 @@ public class HeadlessViewRunnerTests
     /// <summary>短会话时长(真实时间;假会话按 10 ms 供帧)。</summary>
     private static readonly TimeSpan Short = TimeSpan.FromMilliseconds(400);
 
+    /// <summary>系统定时器粒度带来的余量:Task.Delay 可能早不到一个粒度触发(Windows 默认 15.6 ms)。</summary>
+    private static readonly TimeSpan TimerSlack = TimeSpan.FromMilliseconds(50);
+
     // ---------------------------------------------------------------- 选项与结果形状
 
     [Fact]
@@ -84,7 +87,11 @@ public class HeadlessViewRunnerTests
             CancellationToken.None);
         await StopStreamingAsync(feed, streaming);
 
-        Assert.True(result.Duration >= Short, $"实际会话时长 {result.Duration.TotalMilliseconds:F0} ms 短于要求的 {Short.TotalMilliseconds} ms");
+        // Task.Delay 受系统定时器粒度影响,可能比要求的时长早不到一个粒度(Windows 默认 15.6 ms)触发;
+        // 量到的会话时长只要求「没有提前收场」:不早于要求的时长减去这一余量
+        Assert.True(
+            result.Duration >= Short - TimerSlack,
+            $"实际会话时长 {result.Duration.TotalMilliseconds:F0} ms,要求的 {Short.TotalMilliseconds} ms(允许早 {TimerSlack.TotalMilliseconds:0} ms)");
         Assert.Equal(ViewSessionEndReasons.Cancelled, result.SessionEndReason); // 没有故障、由调用方收场
         Assert.True(result.CompletedDuration);
         Assert.True(result.FramesPresented >= 5, $"仅呈现 {result.FramesPresented} 帧(假会话按 10 ms 供帧,{Short.TotalMilliseconds} ms 内应远多于 5)");
@@ -285,6 +292,63 @@ public class HeadlessViewRunnerTests
                 cancellation.Token));
 
         Assert.Equal(1, connector.ConnectCount);
+    }
+
+    [Fact]
+    public async Task CallerCancellation_MidSession_WithoutAScript_CancelsTheRun_InsteadOfReportingAFullDuration()
+    {
+        // 命令行复测跑到一半按 Ctrl+C(没有输入脚本,与 HeadlessMode 同形):连接已建立、帧在流动,调用方取消——
+        // ViewClient 的 RunAsync 在取消时同样正常返回、原因记 Cancelled,不得因此被当成「时长跑满」交出一份完整的测量
+        var (clock, session) = StartStreaming(out var feed, out var streaming);
+        var client = HeadlessHarness.CreateClient(new FlakyConnector(session), new ScriptedDecoder(), clock);
+        using var cancellation = new CancellationTokenSource();
+        var watch = Stopwatch.StartNew();
+        var run = HeadlessViewRunner.RunAsync(
+            HeadlessHarness.Options(TimeSpan.FromSeconds(20), TimeSpan.FromMilliseconds(20)),
+            () => client,
+            during: null,
+            cancellation.Token);
+
+        while (client.FramesPresented < 3)
+        {
+            await Task.Delay(10);
+        }
+
+        cancellation.Cancel(); // 会话中途:已连接、已出帧
+
+        var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+
+        Assert.Equal(cancellation.Token, exception.CancellationToken); // 按调用方的令牌交出
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10), $"调用方已取消,运行仍耗时 {watch.Elapsed.TotalSeconds:F1} s");
+        Assert.Equal(1, session.DisposeCount); // 取消同样不留会话
+        await StopStreamingAsync(feed, streaming);
+    }
+
+    [Fact]
+    public async Task CallerCancellation_MidSession_WithAScript_IsReportedWithTheCallersToken()
+    {
+        // 带输入脚本时,调用方的取消经链接令牌先打断了脚本:交出的仍是调用方的取消,不是「脚本出错」
+        var (clock, session) = StartStreaming(out var feed, out var streaming);
+        using var cancellation = new CancellationTokenSource();
+
+        var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            HeadlessViewRunner.RunAsync(
+                HeadlessHarness.Options(TimeSpan.FromSeconds(20), TimeSpan.FromMilliseconds(20)),
+                () => HeadlessHarness.CreateClient(new FlakyConnector(session), new ScriptedDecoder(), clock),
+                async (client, token) =>
+                {
+                    while (client.FramesPresented < 3)
+                    {
+                        await Task.Delay(10, token);
+                    }
+
+                    cancellation.Cancel(); // 会话中途:已连接、已出帧
+                },
+                cancellation.Token));
+
+        Assert.Equal(cancellation.Token, exception.CancellationToken);
+        Assert.Equal(1, session.DisposeCount);
+        await StopStreamingAsync(feed, streaming);
     }
 
     // ---------------------------------------------------------------- 夹具

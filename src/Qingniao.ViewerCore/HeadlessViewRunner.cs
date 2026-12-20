@@ -14,7 +14,8 @@ namespace Qingniao.ViewerCore;
 /// <see cref="ViewClient"/> / <see cref="ViewConnection"/>,只少了窗口与呈现器。
 /// <para><b>会话怎么结束</b>:跑满 <see cref="ViewerOptions.Duration"/> 属正常收场(<see cref="HeadlessResult.CompletedDuration"/>);
 /// 被控端提前结束或解码 / 传输故障时立即返回,原因在 <see cref="HeadlessResult.SessionEndReason"/>。
-/// 连接失败不在时限内恢复则抛出(<see cref="TimeoutException"/> / 身份被拒 / 调用方取消)。</para>
+/// 连接失败不在时限内恢复则抛出(<see cref="TimeoutException"/> / 身份被拒)。调用方取消——无论在连接阶段还是会话中途
+/// (命令行复测的 Ctrl+C)——一律以 <see cref="OperationCanceledException"/> 交出、不返回结果:半截会话不是一次测量。</para>
 /// <para><b>计量</b>(M2-G / M2-L):输入响应 RTT 与呈现段都在查看端时钟上求差,帧间隔只在发送端域内求差;只测得并记录,
 /// 不设任何阈值。M2 的控制协议没有 ping / pong,「网络 RTT」一列没有载体。</para>
 /// <para>返回前 <see cref="ViewClient"/> 已释放(查看端 <c>DisposeAsync</c> 即被控端察觉断开的时刻)。</para>
@@ -82,17 +83,30 @@ public static class HeadlessViewRunner
         var probes = RunProbesAsync(client, options.InputProbeInterval, options.Duration, connectedAt, session.Token);
 
         var finished = await Task.WhenAny(run, duration, script).ConfigureAwait(false);
-        session.Cancel(); // 时长已到 / 会话已结束 / 脚本出错:其余各路一律收场
+        session.Cancel(); // 时长已到 / 会话已结束 / 脚本出错 / 调用方取消:其余各路一律收场
 
-        if (finished == script)
+        try
         {
-            await script; // 会话仍在时脚本抛出的异常:原样上抛(脚本只可能因异常先于时长与会话结束)
-            throw new InvalidOperationException("输入脚本不应无异常地先行结束。");
+            if (finished == script)
+            {
+                await script; // 会话仍在时脚本抛出的异常:原样上抛(脚本只可能因异常或被取消而先结束)
+                throw new InvalidOperationException("输入脚本不应无异常地先行结束。");
+            }
+
+            await ObserveQuietlyAsync(script, log, "输入脚本");
+            await ObserveQuietlyAsync(probes, log, "输入探测");
+            await run.ConfigureAwait(false); // ViewClient 的契约:RunAsync 正常返回,原因经属性交出
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // 调用方的取消(命令行复测的 Ctrl+C)经链接令牌先打断了脚本:按调用方的令牌交出,不归成「脚本出错」
+            cancellationToken.ThrowIfCancellationRequested();
+            throw;
         }
 
-        await ObserveQuietlyAsync(script, log, "输入脚本");
-        await ObserveQuietlyAsync(probes, log, "输入探测");
-        await run.ConfigureAwait(false); // ViewClient 的契约:RunAsync 正常返回,原因经属性交出
+        // ViewClient 的 RunAsync 在取消时同样正常返回、原因记 Cancelled,与「时长跑满」分不开:
+        // 按调用方的令牌复核——会话中途的取消原样上抛,不被当成一次跑满时长的测量(审查修复波 I-2)
+        cancellationToken.ThrowIfCancellationRequested();
 
         var elapsed = Stopwatch.GetElapsedTime(connectedAt);
         var presented = client.FramesPresented;
