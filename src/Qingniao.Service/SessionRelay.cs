@@ -119,42 +119,45 @@ internal sealed class SessionRelay(ISessionConnection viewer, SessionEndSignal e
         }
     }
 
-    /// <summary>助手上行泵:直到助手关闭管道、协议违例、会话被取消,或必须结束会话的失败。</summary>
+    /// <summary>
+    /// 助手上行泵:直到助手关闭管道、协议违例(含控制行不是合法 JSON、具名消息缺字段)、会话被取消,或必须结束会话的失败。
+    /// <para><b>泵契约:绝不向调用方抛异常</b>——任何失败都转成结束信号。协调器靠该信号才进入关停次序;
+    /// 泵若把异常抛出去,会话就悬在 Active、助手永远收不到 EOF(审查修复波 I-1)。</para>
+    /// </summary>
     public async Task RunHelperUplinkAsync(IHelperEndpoint helper, CancellationToken cancellationToken)
     {
-        while (true)
+        try
         {
-            HelperPipeMessage message;
-            try
+            while (true)
             {
-                message = await helper.ReadAsync(cancellationToken);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                return;
-            }
-            catch (Exception exception) when (
-                exception is EndOfStreamException or HelperPipeProtocolException or HelperIdentityException or IOException)
-            {
-                end.TrySet(SessionEndReasons.HelperClosed, $"助手上行结束:{exception.Message}", exception);
-                return;
-            }
-
-            switch (message)
-            {
-                case HelperVideoFrame frame:
-                    if (!await SendViewerFrameAsync(frame, cancellationToken))
+                var message = await helper.ReadAsync(cancellationToken);
+                switch (message)
+                {
+                    case HelperVideoFrame frame:
+                        if (!await SendViewerFrameAsync(frame, cancellationToken))
+                            return;
+                        break;
+                    case HelperControlLine line when line.Message.Type == HelperMessageTypes.SessionEnded:
+                        // 先校验形状再转发:reason 缺失的 SessionEnded 是助手侧异常,不转给查看端(由下方兜底 catch 收口)
+                        var reported = HelperSessionEnded.FromMessage(line.Message).Reason;
+                        await SendViewerControlBestEffortAsync(line.Message.ToControlMessage(), cancellationToken);
+                        end.TrySet(SessionEndReasons.HelperReported, $"助手报告会话结束:{reported}");
                         return;
-                    break;
-                case HelperControlLine line when line.Message.Type == HelperMessageTypes.SessionEnded:
-                    await SendViewerControlBestEffortAsync(line.Message.ToControlMessage(), cancellationToken);
-                    end.TrySet(SessionEndReasons.HelperReported, $"助手报告会话结束:{HelperSessionEnded.FromMessage(line.Message).Reason}");
-                    return;
-                case HelperControlLine line:
-                    if (!await SendViewerControlAsync(line.Message.ToControlMessage(), cancellationToken))
-                        return;
-                    break;
+                    case HelperControlLine line:
+                        if (!await SendViewerControlAsync(line.Message.ToControlMessage(), cancellationToken))
+                            return;
+                        break;
+                }
             }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // 停泵:关停次序的第一步
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            // 助手关闭管道 / 管道协议违例 / 控制行非法 / 任何未预期的失败:一律转成结束信号
+            end.TrySet(SessionEndReasons.HelperClosed, $"助手上行结束:{exception.Message}", exception);
         }
     }
 

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.IO;
 using System.Runtime.Versioning;
+using System.Text;
 using System.Threading.Channels;
 using Qingniao.Core.Ipc;
 using Qingniao.Core.Transport;
@@ -176,6 +177,9 @@ internal sealed class InProcessFakeHelper : IAsyncDisposable
     /// <summary>true = 收到 SessionEnded 只记录、不退出(模拟不守规矩的助手):服务须在宽限期后强制回收。</summary>
     public bool IgnoreSessionEnded { get; set; }
 
+    /// <summary>收到 SessionEnded 时的附加行为(如在关停排空阶段再上行一条坏行然后关管道),在退出循环之前执行。</summary>
+    public Func<InProcessFakeHelper, HelperControlMessage, Task>? OnSessionEnded { get; set; }
+
     /// <summary>连接管道并发出 HelperReady(真实助手启动即连),随后进入接收循环。</summary>
     public static async Task<InProcessFakeHelper> ConnectAsync(
         string pipeName, Func<HelperSessionStart, InProcessFakeHelper, CancellationToken, Task>? onStarted, CancellationToken cancellationToken)
@@ -192,6 +196,13 @@ internal sealed class InProcessFakeHelper : IAsyncDisposable
     /// <summary>助手 → 服务:上行一条控制行(如将来的 InputAck,或助手侧的 SessionEnded)。</summary>
     public Task SendControlAsync(HelperControlMessage message) =>
         _client.WriteControlAsync(message, CancellationToken.None);
+
+    /// <summary>助手 → 服务:绕过编解码器写一行原始文本(制造协议违例:非 JSON 行、缺字段的消息等)。</summary>
+    public Task SendRawLineAsync(string rawLine) =>
+        _client.WriteRawAsync(Encoding.UTF8.GetBytes(rawLine + "\n"), CancellationToken.None);
+
+    /// <summary>直接关闭管道端(模拟助手进程退出),不等待接收循环;可在循环内的钩子里调用。</summary>
+    public void ClosePipe() => _client.Dispose();
 
     /// <summary>模拟助手进程退出:直接关闭管道端(服务读到 EOF)。返回后接收循环已结束。</summary>
     public async Task ExitAsync()
@@ -246,14 +257,16 @@ internal sealed class InProcessFakeHelper : IAsyncDisposable
                 if (control.Type == HelperMessageTypes.SessionEnded)
                 {
                     EndReason = HelperSessionEnded.FromMessage(control).Reason;
+                    if (OnSessionEnded is { } onSessionEnded)
+                        await onSessionEnded(this, control);
                     if (!IgnoreSessionEnded)
                         break;
                 }
             }
         }
-        catch (Exception exception) when (exception is EndOfStreamException or OperationCanceledException or HelperPipeProtocolException or IOException or FormatException)
+        catch (Exception exception) when (exception is EndOfStreamException or OperationCanceledException or HelperPipeProtocolException or IOException or FormatException or ObjectDisposedException)
         {
-            // 管道被服务端关闭(EOF)或取消:正常收尾
+            // 管道被服务端关闭(EOF)、被测试钩子关闭或取消:正常收尾
         }
         finally
         {

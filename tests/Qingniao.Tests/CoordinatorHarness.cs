@@ -51,7 +51,8 @@ internal sealed class CoordinatorHarness : IAsyncDisposable
 
     /// <summary>启动协调器:<paramref name="seed"/> 预置信任列表,<paramref name="options"/> 覆盖选项;
     /// 默认用假传输端(<paramref name="configureAcceptor"/> 在接受循环启动前预置其行为,如监听失败);
-    /// 真实 QUIC 测试经 <paramref name="acceptor"/> 传入生产适配器。</summary>
+    /// 真实 QUIC 测试经 <paramref name="acceptor"/> 传入生产适配器;<paramref name="promptOverride"/> 用别的询问委托
+    /// 替掉默认脚本(如接真实的 <see cref="ConsoleTrustPrompt"/> 配假的标准输入)。</summary>
     public static CoordinatorHarness Start(
         Action<TrustList>? seed = null,
         SessionCoordinatorOptions? options = null,
@@ -59,7 +60,8 @@ internal sealed class CoordinatorHarness : IAsyncDisposable
         InProcessFakeHelperLauncher? launcher = null,
         Action<FakeSessionAcceptor>? configureAcceptor = null,
         string? trustListPath = null,
-        TimeSpan? gracefulCloseTimeout = null)
+        TimeSpan? gracefulCloseTimeout = null,
+        TrustPromptDelegate? promptOverride = null)
     {
         // 临时目录只在需要落信任列表时才建(外部给定路径时不留空目录)
         trustListPath ??= Path.Combine(
@@ -76,7 +78,7 @@ internal sealed class CoordinatorHarness : IAsyncDisposable
             options ?? new SessionCoordinatorOptions { RefusalGracePeriod = TimeSpan.FromMilliseconds(150) }, // 拒绝宽限取短:假查看端不会自己断开
             resolvedAcceptor,
             trustList,
-            prompt.AskAsync,
+            promptOverride ?? prompt.AskAsync,
             // 助手关停宽限默认给得很长:会话能在时限内回到 Idle 就证明是「助手收到 SessionEnded 后自己关端」,不是靠宽限到期强杀
             new LaunchedHelperEndpointFactory(
                 new HelperEndpointOptions { GracefulCloseTimeout = gracefulCloseTimeout ?? TimeSpan.FromSeconds(10) },

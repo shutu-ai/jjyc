@@ -69,6 +69,10 @@ internal sealed class HelperPipeTestClient : IAsyncDisposable
     public Task WriteFrameAsync(FrameHeader header, ReadOnlyMemory<byte> h264Nals, CancellationToken cancellationToken) =>
         _codec.WriteFrameAsync(header, h264Nals, cancellationToken);
 
+    /// <summary>绕过编解码器直接写管道(制造协议违例:非 JSON 行、缺字段的消息等)。</summary>
+    public Task WriteRawAsync(ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken) =>
+        _pipe.WriteAsync(bytes, cancellationToken).AsTask(); // Stream 的 ReadOnlyMemory 重载返回 ValueTask
+
     public ValueTask DisposeAsync() => _pipe.DisposeAsync();
 
     public void Dispose() => _pipe.Dispose();

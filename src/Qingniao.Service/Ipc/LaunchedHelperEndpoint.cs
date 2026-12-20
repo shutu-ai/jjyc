@@ -96,6 +96,10 @@ internal sealed class LaunchedHelperEndpoint(
     /// <summary>助手进程 Id 的留底:进程对象在回收后被释放,之后不能再向它取 Id。</summary>
     private readonly int _processId = process.Id;
 
+    private readonly object _closeGate = new();
+
+    private Task? _closeTask;
+
     private int _ended;
 
     public int? HelperProcessId => _processId;
@@ -137,34 +141,37 @@ internal sealed class LaunchedHelperEndpoint(
         if (Interlocked.Exchange(ref _ended, 1) != 0)
             return;
 
-        // 1) 关停通知:尽力而为(助手可能已退出)
         try
         {
-            using var writeDeadline = new CancellationTokenSource(options.GracefulCloseTimeout);
-            await connection.WriteControlAsync(new HelperSessionEnded(reason).ToMessage(), writeDeadline.Token);
-        }
-        catch (Exception exception) when (
-            exception is not OutOfMemoryException and not HelperLaunchException and not ArgumentException)
-        {
-            log.Debug($"[helper-ipc] 向助手下发 SessionEnded 未送达({exception.GetType().Name}),按强制回收处理。");
-        }
+            // 1) 关停通知:尽力而为(助手可能已退出)
+            try
+            {
+                using var writeDeadline = new CancellationTokenSource(options.GracefulCloseTimeout);
+                await connection.WriteControlAsync(new HelperSessionEnded(reason).ToMessage(), writeDeadline.Token);
+            }
+            catch (Exception exception) when (
+                exception is not OutOfMemoryException and not HelperLaunchException and not ArgumentException)
+            {
+                log.Debug($"[helper-ipc] 向助手下发 SessionEnded 未送达({exception.GetType().Name}),按强制回收处理。");
+            }
 
-        // 2) 等助手关闭其端:本方法此刻是管道的唯一读者,读到 EOF 为止(宽限内);期间到达的尾帧 / 尾行一律丢弃
-        if (!await WaitPeerClosedAsync(options.GracefulCloseTimeout))
-        {
-            log.Warn(
-                $"[helper-ipc] 助手(pid={_processId})未在 {options.GracefulCloseTimeout.TotalSeconds:0.###} 秒内关闭管道,强制回收。");
+            // 2) 等助手关闭其端:本方法此刻是管道的唯一读者,读到 EOF 为止(宽限内);期间到达的尾帧 / 尾行一律丢弃
+            if (!await WaitPeerClosedAsync(options.GracefulCloseTimeout))
+            {
+                log.Warn(
+                    $"[helper-ipc] 助手(pid={_processId})未在 {options.GracefulCloseTimeout.TotalSeconds:0.###} 秒内关闭管道,强制回收。");
+            }
         }
-
-        await CloseAsync();
+        finally
+        {
+            // 关停途中抛出任何异常也必须走到收尾:不留管道与进程。`_ended` 此前已置位,DisposeAsync 不会再做这件事
+            // (审查修复波 I-1:排空时读到非法行曾让 EndAsync 半途抛出,助手进程因此从未被回收)。
+            await CloseAsync();
+        }
     }
 
-    public async ValueTask DisposeAsync()
-    {
-        if (Interlocked.Exchange(ref _ended, 1) != 0)
-            return;
-        await CloseAsync();
-    }
+    /// <summary>强制收尾(不发通知、不排空):与 <see cref="EndAsync"/> 的收尾共用同一任务,幂等。</summary>
+    public async ValueTask DisposeAsync() => await CloseAsync();
 
     private async Task<bool> WaitPeerClosedAsync(TimeSpan grace)
     {
@@ -175,9 +182,14 @@ internal sealed class LaunchedHelperEndpoint(
                 _ = await connection.ReadAsync(deadline.Token);
         }
         catch (Exception exception) when (
-            exception is EndOfStreamException or HelperPipeProtocolException or HelperIdentityException or IOException)
+            exception is EndOfStreamException
+                or HelperPipeProtocolException
+                or HelperIdentityException
+                or IOException
+                or FormatException // 排空期间读到非法的控制行:同样是「助手已不再正常说话」,不必再等
+                or ObjectDisposedException)
         {
-            return true; // 助手已关闭管道端(或协议违例):不必再等
+            return true;
         }
         catch (OperationCanceledException)
         {
@@ -185,7 +197,16 @@ internal sealed class LaunchedHelperEndpoint(
         }
     }
 
-    private async Task CloseAsync()
+    /// <summary>收尾任务只启动一次:先到者执行,其余调用方(含并发的 DisposeAsync)等同一次收尾完成,不会提前返回。</summary>
+    private Task CloseAsync()
+    {
+        lock (_closeGate)
+        {
+            return _closeTask ??= CloseCoreAsync();
+        }
+    }
+
+    private async Task CloseCoreAsync()
     {
         try
         {

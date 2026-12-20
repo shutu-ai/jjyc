@@ -299,17 +299,29 @@ public sealed class SessionCoordinator : IAsyncDisposable
         // 上行泵有自己的停止令牌:关停时先停泵(EndAsync 要接管管道读取),与查看端泵的停止互不牵连
         using var uplinkLifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
         var uplink = relay.RunHelperUplinkAsync(helper, uplinkLifetime.Token);
+        _ = uplink.ContinueWith(
+            task => ObserveUplinkExit(task, end),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default); // 看门狗:上行泵一旦退出而结束信号未置位(乃至把异常带出),会话不得悬在 Active
         var ended = await WaitForEndAsync(end, token);
         if (ended.Exception is null)
             _log.Info($"[session] 会话结束:指纹 {fingerprint},原因 {ended.Reason}({ended.Detail})。");
         else
             _log.Warn($"[session] 会话结束:指纹 {fingerprint},原因 {ended.Reason}({ended.Detail})。");
 
-        // 关停次序:先助手(停上行泵 → 写 SessionEnded → 等它关端 → 回收进程树),再查看端泵,最后由调用方释放会话
-        uplinkLifetime.Cancel();
-        await uplink;
-        await helper.EndAsync(ended.Reason);
-        await helper.DisposeAsync();
+        // 关停次序:先助手(停上行泵 → 写 SessionEnded → 等它关端 → 回收进程树),再查看端泵,最后由调用方释放会话。
+        // 途中抛出任何异常也要把助手通道收干净(finally,幂等):不泄漏管道与进程(审查修复波 I-1)。
+        try
+        {
+            uplinkLifetime.Cancel();
+            await uplink;
+            await helper.EndAsync(ended.Reason);
+        }
+        finally
+        {
+            await helper.DisposeAsync();
+        }
 
         if (ended.Reason is SessionEndReasons.HelperClosed or SessionEndReasons.HelperReported)
         {
@@ -455,6 +467,17 @@ public sealed class SessionCoordinator : IAsyncDisposable
         {
             return new SessionEnd(SessionEndReasons.Shutdown, "服务停止", null);
         }
+    }
+
+    /// <summary>
+    /// 上行泵退出的看门狗:正常关停时结束信号已先置位,这里的 TrySet 是空操作;若泵未经信号就退出,
+    /// 或(违背泵契约)把异常带了出来,则补置「助手侧异常」结束信号并记录——协调器等的是结束信号,不是泵的任务。
+    /// </summary>
+    private void ObserveUplinkExit(Task uplink, SessionEndSignal end)
+    {
+        if (uplink.IsFaulted)
+            _log.Error("[session] 助手上行泵异常退出(泵不应抛异常,按助手侧异常结束会话)。", uplink.Exception);
+        end.TrySet(SessionEndReasons.HelperClosed, "助手上行泵已退出");
     }
 
     private void Track(Task handler)

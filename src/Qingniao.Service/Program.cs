@@ -132,11 +132,13 @@ host.Exited += (_, e) =>
 var sessionEndPoint = new IPEndPoint(launch.ListenAddress ?? IPAddress.IPv6Any, config.SessionPort);
 await using var sessionServer = new QuicSessionServer(
     sessionEndPoint, nodeIdentity, fingerprint => trustList.Classify(fingerprint) != TrustState.Denied);
+// 控制台询问:进程内一个实例(唯一的标准输入读取任务随进程存活;M3 换托盘)
+var trustPrompt = new ConsoleTrustPrompt();
 await using var coordinator = new SessionCoordinator(
     new SessionCoordinatorOptions(),
     new QuicSessionAcceptor(sessionServer),
     trustList,
-    ConsoleTrustPrompt.AskAsync,
+    trustPrompt.AskAsync,
     HelperEndpoints.Launching(new HelperEndpointOptions { HelperExePath = helperExePath }, log),
     log);
 
