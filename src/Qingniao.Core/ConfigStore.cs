@@ -81,6 +81,7 @@ public static class ConfigStore
     {
         MeshPort = dto.MeshPort ?? Defaults.MeshPort,
         AdminPort = dto.AdminPort ?? Defaults.AdminPort,
+        SessionPort = dto.SessionPort ?? Defaults.SessionPort, // M2-T4 的会话端口:此前 Save 写得出而 Load 读不回
         YggdrasilExePath = dto.YggdrasilExePath ?? Defaults.YggdrasilExePath,
         VpnCidrs = dto.VpnCidrs ?? [.. Defaults.VpnCidrs],
         StunServers = dto.StunServers ?? [.. Defaults.StunServers],
@@ -97,6 +98,8 @@ public static class ConfigStore
         public int? MeshPort { get; set; }
 
         public int? AdminPort { get; set; }
+
+        public int? SessionPort { get; set; }
 
         public string? YggdrasilExePath { get; set; }
 

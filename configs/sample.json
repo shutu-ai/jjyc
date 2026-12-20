@@ -1,6 +1,7 @@
 {
   "meshPort": 13371,
   "adminPort": 13372,
+  "sessionPort": 13381,
   "vpnCidrs": [],
   "yggdrasilExePath": "tools/yggdrasil/yggdrasil.exe",
   "bandwidthEndpoint": null,
