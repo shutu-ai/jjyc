@@ -4,6 +4,10 @@
     <ProjectReference Include="..\Qingniao.Core\Qingniao.Core.csproj" />
     <ProjectReference Include="..\Qingniao.Mesh\Qingniao.Mesh.csproj" />
     <ProjectReference Include="..\Qingniao.LinkManager\Qingniao.LinkManager.csproj" />
+    <!-- M2-T8:仅用于打包——把会话助手 Qingniao.SessionHelper.exe(+ dll / deps / runtimeconfig)随服务构建落到服务程序同目录,
+         即 HelperEndpointOptions.HelperExePath 的默认位置(T7 组装根:Path.Combine(AppContext.BaseDirectory, "Qingniao.SessionHelper.exe"))。
+         服务代码不引用助手的任何类型(两侧只经 Core 的管道协议对话);实测对 Exe 工程的项目引用会把其可执行文件带进本工程输出。 -->
+    <ProjectReference Include="..\Qingniao.SessionHelper\Qingniao.SessionHelper.csproj" />
   </ItemGroup>
 
   <!-- M2-T7:会话协调器的传输/助手拉起缝与管道协议内部件对单元测试可见(与 Core/Mesh/LinkManager/SelfCheck 同款) -->

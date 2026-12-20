@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- M2-T8:worker / 管道客户端与原生 API 缝对单元测试可见(与 Core / Service 同款) -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="Qingniao.Tests" />
+  </ItemGroup>
+
+  <!-- 助手是被控端服务的对等进程:只依赖 Core(管道编解码、采集、编码、注入),绝不链接 Qingniao.Service
+       (服务程序集持有全部密钥处理代码;助手不接触任何私钥,M2-H)。目标框架随 Directory.Build.props(与各工程一致)。 -->
+  <ItemGroup>
+    <ProjectReference Include="..\Qingniao.Core\Qingniao.Core.csproj" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+</Project>
