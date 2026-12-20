@@ -61,8 +61,9 @@ internal sealed class CoordinatorHarness : IAsyncDisposable
         string? trustListPath = null,
         TimeSpan? gracefulCloseTimeout = null)
     {
-        var directory = Directory.CreateTempSubdirectory("qingniao-coordinator-test-").FullName;
-        trustListPath ??= Path.Combine(directory, "trust-list.json");
+        // 临时目录只在需要落信任列表时才建(外部给定路径时不留空目录)
+        trustListPath ??= Path.Combine(
+            Directory.CreateTempSubdirectory("qingniao-coordinator-test-").FullName, "trust-list.json");
         var trustList = new TrustList(trustListPath);
         seed?.Invoke(trustList);
         var log = new CapturingLog();
@@ -174,6 +175,22 @@ internal sealed class CoordinatorHarness : IAsyncDisposable
         await _coordinator.DisposeAsync();
         await _acceptor.DisposeAsync();
         _stop.Dispose();
+        DeleteTempDirectoryQuietly(Path.GetDirectoryName(TrustListPath));
+    }
+
+    /// <summary>测试自己的临时目录用毕即删(不向 %TEMP% 泄漏);删除失败不影响测试结论。</summary>
+    private static void DeleteTempDirectoryQuietly(string? directory)
+    {
+        if (string.IsNullOrEmpty(directory))
+            return;
+        try
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // 仍有文件被占用等:留给系统清理
+        }
     }
 
     private bool _stopped;

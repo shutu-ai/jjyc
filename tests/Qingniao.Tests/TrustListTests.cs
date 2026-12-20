@@ -14,7 +14,7 @@ namespace Qingniao.Tests;
 /// 写盘失败同样抛出且内存状态不变。</item>
 /// </list>
 /// </summary>
-public class TrustListTests
+public class TrustListTests : IDisposable
 {
     private const string FingerprintA = "0123456789abcdef";
 
@@ -22,8 +22,30 @@ public class TrustListTests
 
     private const string FingerprintC = "aaaaaaaaaaaaaaaa";
 
-    private static string CreateTempDir() =>
-        Directory.CreateTempSubdirectory("qingniao-trustlist-test-").FullName;
+    private readonly List<string> _tempDirectories = new();
+
+    /// <summary>创建临时目录并登记;测试结束时统一删除,不向 %TEMP% 泄漏。</summary>
+    private string CreateTempDir()
+    {
+        var directory = Directory.CreateTempSubdirectory("qingniao-trustlist-test-").FullName;
+        _tempDirectories.Add(directory);
+        return directory;
+    }
+
+    public void Dispose()
+    {
+        foreach (var directory in _tempDirectories)
+        {
+            try
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // 删除失败不影响测试结论
+            }
+        }
+    }
 
     private static string FilePathIn(string directory) => Path.Combine(directory, "trust-list.json");
 

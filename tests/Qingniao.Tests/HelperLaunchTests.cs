@@ -15,7 +15,7 @@ namespace Qingniao.Tests;
 /// </list>
 /// </summary>
 [SupportedOSPlatform("windows")]
-public class HelperLaunchTests
+public class HelperLaunchTests : IDisposable
 {
     private const int ErrorPrivilegeNotHeld = 1314;
 
@@ -25,11 +25,30 @@ public class HelperLaunchTests
 
     private static string ExistingExe => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "whoami.exe");
 
-    private static string TempExePath()
+    private readonly List<string> _tempFiles = new();
+
+    /// <summary>创建一个仅"存在"的临时 exe 并登记;测试结束时删除。</summary>
+    private string TempExePath()
     {
         var path = Path.Combine(Path.GetTempPath(), "qng-helper-" + Guid.NewGuid().ToString("N") + ".exe");
-        File.WriteAllBytes(path, [0x4D, 0x5A]); // 仅需存在:缝测试不真的执行它
+        _tempFiles.Add(path);
+        File.WriteAllBytes(path, [0x4D, 0x5A]); // MZ:只需文件存在,缝测试不真的执行它
         return path;
+    }
+
+    public void Dispose()
+    {
+        foreach (var path in _tempFiles)
+        {
+            try
+            {
+                File.Delete(path);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // 删除失败不影响测试结论
+            }
+        }
     }
 
     // ---------------------------------------------------------------- WTS 路径(服务形态)
