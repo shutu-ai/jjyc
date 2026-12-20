@@ -23,6 +23,8 @@
     <ProjectReference Include="..\..\src\Qingniao.Service\Qingniao.Service.csproj" />
     <!-- M2-T8:会话助手(HelperSessionWorker / HelperChannel)的单元测试落在本工程;其 exe 随之进入测试输出目录(T10 端到端可直接拉起) -->
     <ProjectReference Include="..\..\src\Qingniao.SessionHelper\Qingniao.SessionHelper.csproj" />
+    <!-- M2-T9:主控端核心(ViewClient / MF 解码 / 呈现 / 延迟计量)的单元测试落在本工程 -->
+    <ProjectReference Include="..\..\src\Qingniao.ViewerCore\Qingniao.ViewerCore.csproj" />
   </ItemGroup>
 
   <!-- 测试资产随生成输出落地(规范向量 JSON 等测试在运行期按 AppContext.BaseDirectory 读取) -->

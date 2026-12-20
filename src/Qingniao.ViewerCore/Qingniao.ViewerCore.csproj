@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- M2-T9:主控端核心(查看客户端 / MF 解码 / D3D11 呈现 / 延迟计量)。解码器 / 重排缓冲 / 会话缝对单元测试可见(与 Core / Service / SessionHelper 同款) -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="Qingniao.Tests" />
+  </ItemGroup>
+
+  <!-- 只依赖 Core:帧头 / 控制信封 / EncodedFrame / 输入信封,以及 Core 已选型的 Vortice.Direct3D11 / Vortice.MediaFoundation 3.9.0 绑定
+       (经项目引用传递,不新增 NuGet 依赖)。目标框架随 Directory.Build.props(与各工程一致)。 -->
+  <ItemGroup>
+    <ProjectReference Include="..\Qingniao.Core\Qingniao.Core.csproj" />
+  </ItemGroup>
+
+</Project>

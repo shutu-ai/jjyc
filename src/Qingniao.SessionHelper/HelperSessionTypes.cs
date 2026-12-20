@@ -102,8 +102,9 @@ public static class HelperEndReasons
 /// <summary>助手上行、由服务原样转给查看端控制流的控制消息类型(管道上的扁平形状,T7 §5)。</summary>
 public static class HelperUplinkMessageTypes
 {
-    /// <summary>输入回执:<c>{"type":"InputAck","seq":…,"tick":…}</c>,原样带回批次的 seq / tick(查看端据此测输入响应 RTT,M2-G)。</summary>
-    public const string InputAck = "InputAck";
+    /// <summary>输入回执:<c>{"type":"InputAck","seq":…,"tick":…}</c>,原样带回批次的 seq / tick(查看端据此测输入响应 RTT,M2-G)。
+    /// 类型名常量落在 Core(M2-T9:与查看端 <c>InputAckMessage</c> 共用同一处),两端的线上形状不会漂移。</summary>
+    public const string InputAck = Qingniao.Core.Input.InputAckMessage.MessageType;
 }
 
 /// <summary>一次会话结束的完整记录:结束方式、要报告的原因、对端给出的原因、诊断细节与底层异常。</summary>
