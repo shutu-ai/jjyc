@@ -39,13 +39,17 @@
 - **T4 M2 计划修订(G3)**:✅ PASS——12 项判级(4 Confirmed Bug/3 Confirmed Gap),计划全文修订(commit c309867);**修订不等于实施授权,M2 仍待用户批准**
 - **测试水位**:非 Live 217 → **249/249 绿零警告**;身份 Live 3/3;提交链 a442803→fdc2b68 全程本地未 push
 
-## M2 串流 MVP(QUIC 版)— 🔶 计划已修订待批准(未获实施授权)
+## M2 串流 MVP(QUIC 版)— ✅ 代理侧完成(2026-12-20);Live 验收待操作者执行
 
-- **验收标准(§11)**:LAN 内可流畅操作,测得延迟数据
-- **尖刺已完成(2026-11-12)**:Spike 1 MFTEnumEx——本机 3 个 Intel 硬编确认,NV12→H264 硬编过滤命中 2,HEVC 类型过滤=0 而 H265 硬编存在(裁定 MFT-R1:无过滤枚举+激活后协商,类型过滤不可信);Spike 2 System.Net.Quic——Win11 开箱可用,4 路并发流回显校验通过,RTT 73µs(裁定 QUIC-R1 schannel 私钥须 PFX 重导入、QUIC-R2 ALPN 双处设置、QUIC-R3 服务端 TLS 走 ConnectionOptionsCallback)
-- **计划**:`docs/superpowers/plans/2026-11-12-m2-streaming-mvp.md`(11 任务),**待用户批准**
-- **计划内预记偏差(批准后生效)**:M2 数据路径经服务进程代理、助手直连留 M4 重审;UI=WPF+HwndHost;Noise_XX 用 in-box 原语(Ed25519/X25519 in-box 可用性为 T2 实测门,缺失则裁定换 NSec);D3D/MF 绑定用 Vortice(任务内置能力核查门,缺失面手写 interop)
-- **边界**:锁屏/UAC 注入按 §11 归 M3;M2 只保证会话不崩、解锁后恢复
+- **验收标准(§11)**:LAN 内可流畅操作,测得延迟数据 —— 代理侧机制全部就绪(930/930 非 Live 绿零警告);**实测延迟/流畅度待操作者跑 Live 验收**(验收清单见本节末)
+- **执行**:2026-12-17 用户批准开工(子代理 SDD,11 任务),2026-12-20 完成;26 提交(`437cff5..3b774a1`),非 Live **930/930 绿零警告**(基线 249 → +681)
+- **三进程模型落地**:T7 Qingniao.Service(MeshDaemon 重命名;信任状态机+管道代理+助手拉起)、T8 Qingniao.SessionHelper(采集编码 worker+SendInput 注入)、T9/T10 Viewer(ViewerCore 引擎+WPF 壳+HeadlessViewRunner CLI);协议=T7§5 钉死形状的共享实现(HelperPipeCodec/InputBatchEnvelope/FrameHeader 单点),两侧消费
+- **密码学**:T3 Noise_XX_25519_ChaChaPoly_SHA256 官方向量逐字节一致+Ed25519 身份绑定(M2-D)+每流 HKDF 密钥(M2-F);NSec 26.4.0(in-box 无 Ed25519/X25519 编译期实证,裁定 R-M2-1)
+- **审查链**:11 任务 × 独立审查门(sonnet/opus 按风险分档)+ 7 修复轮(T2 完整性标签/T3 竞态+拆分/T4 五缺陷/T5 色彩契约/T7 收尾+弹窗/T9 HRESULT+重排/T10 断言+退出码)+ T4 抖动追查 + 整分支终审(fable:零 C-I,积压三分类)+ 修复波(`3b774a1`)——全部重审 ADDRESSED
+- **关键偏差与决定**:①T4/T7 信任流互斥→Option A 准入谓词(Unknown=休眠会话+控制台弹窗 60s 默认拒,Denied 握手层 fail-closed)②T2 身份容器加 SHA-256 完整性标签(105B fail-closed)③色彩契约 BT.709 limited 双端声明+入仓钉测试 ④简报事实错误×2 头文件核验纠正(CBR=0;intra-refresh 无效→GOP=30)⑤帧乱序实测→T9 FrameId 重排(32 帧/100ms)⑥WARP 无视频处理器→软解回退+硬件像素测试可见跳过 ⑦TFM net10.0(预存状态,Viewer 除外)——终审建议对齐 net10.0-windows,**待用户裁定**
+- **遗留债务(终审三分类)**:**M3**(按优先序):accept-loop 握手超时(居首,静默对端阻塞准入)、Job object 孤儿清理、Denied 重连退避、_opened 流键退役、指纹/ACL 第三副本提取共享助手、IdentityStore 读路径 ACL 检查、助手日志文件 sink、载体级 M2-B 回归测试、会话控制契约上提 Core、TFM 对齐(待裁定);**M4/打磨**:自适应码率、关键帧请求重连、网络 RTT 载体、宽高比保持、多显示器、IME 桥、键盘逃逸债、测试琐事杂项
+- **硬约束再审计**:A1 无厂商云 ✅ A2 端到端加密(Noise 唯一信任锚,QUIC 仅管道加密)✅ A3 中继只见密文 ✅ A4 未信任显式批准(TrustList+弹窗,refused 不落盘)✅ A5 clean-room ✅ A6 日志无屏幕内容/密钥(grep 审计,UnicodeText ToString 主动脱敏)✅ A7 in-box 优先+三例外有裁定(NSec/Vortice/MEL.Abstractions)✅
+- **验收清单(操作者执行)**:①全部 Live 套件(Capture×3——StaticScreen 需真实控制台会话,本会话曾报 DXGI_ERROR_UNSUPPORTED;Encoder;Decode;Input SendInput×5 'A';E2E——需管理员 TUN 或 opt-in QNG_E2E_LOOPBACK)②`--headless` 延迟复测记录数字 ③glass-to-glass 手工测量(README M2 章节)④防火墙规则实际添加/回滚演练
 
 ## M3 IPv4 打洞 + 两档邀请码 + 锁屏/UAC 注入 — ⬜ 未开始
 
