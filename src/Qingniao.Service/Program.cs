@@ -142,6 +142,11 @@ await using var coordinator = new SessionCoordinator(
     HelperEndpoints.Launching(new HelperEndpointOptions { HelperExePath = helperExePath }, log),
     log);
 
+// M2-T10:会话状态跃迁写进控制台日志——服务进程之外(端到端测试 / 操作者)观察协调器状态的唯一通道:
+// 「查看端断开后回到 Idle、可再连」由此在带外可见。跃迁本身来自 SessionCoordinator.StateChanged(T7)。
+coordinator.StateChanged += (_, change) =>
+    log.Info($"[session] 状态:{change.Previous} → {change.Current}{(change.Fingerprint is null ? string.Empty : $"(指纹 {change.Fingerprint})")}");
+
 Console.WriteLine(
     $"[qng] 启动:mesh={config.MeshPort} admin={config.AdminPort} session={config.SessionPort} " +
     $"配置={launch.ConfigPath} 扫描间隔={launch.ScanIntervalSeconds}s 节点名={Environment.MachineName}");

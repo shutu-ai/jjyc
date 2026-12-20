@@ -1,0 +1,39 @@
+<Window x:Class="Qingniao.Viewer.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:Qingniao.Viewer"
+        Title="青鸟 主控端" Width="1100" Height="740" MinWidth="640" MinHeight="480"
+        WindowStartupLocation="CenterScreen">
+    <!-- M2-T10 的 MVP 壳:目标输入(节点名或 overlay 地址)+ 目标指纹 / 连接与断开 / 视频渲染区(HwndHost)/ 状态条。
+         键鼠捕获在渲染区(RenderHost)自己的窗口过程里完成(HwndHost 的子窗口在 WPF 空域之外)。 -->
+    <DockPanel>
+        <StatusBar DockPanel.Dock="Bottom" Padding="8,3">
+            <StatusBarItem><TextBlock x:Name="StateText" Text="未连接" /></StatusBarItem>
+            <Separator />
+            <StatusBarItem><TextBlock x:Name="FingerprintsText" Text="指纹对:—" /></StatusBarItem>
+            <Separator />
+            <StatusBarItem><TextBlock x:Name="LatencyText" Text="P50 — / P95 —" /></StatusBarItem>
+            <Separator />
+            <StatusBarItem><TextBlock x:Name="FpsText" Text="— fps" /></StatusBarItem>
+        </StatusBar>
+
+        <Border DockPanel.Dock="Top" Padding="10,8" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource {x:Static SystemColors.ControlLightBrush}}">
+            <DockPanel>
+                <Button x:Name="DisconnectButton" DockPanel.Dock="Right" Content="断开" MinWidth="72" Margin="8,0,0,0"
+                        IsEnabled="False" Click="Disconnect_Click" />
+                <Button x:Name="ConnectButton" DockPanel.Dock="Right" Content="连接" MinWidth="72" Margin="8,0,0,0"
+                        IsDefault="True" Click="Connect_Click" />
+                <TextBlock DockPanel.Dock="Left" Text="目标指纹" VerticalAlignment="Center" Margin="12,0,6,0" />
+                <TextBox x:Name="FingerprintBox" DockPanel.Dock="Left" Width="150" VerticalContentAlignment="Center"
+                         MaxLength="16" ToolTip="被控端启动横幅里的「本机指纹」(16 位十六进制);握手必须核对对端身份" />
+                <TextBlock DockPanel.Dock="Left" Text="目标" VerticalAlignment="Center" Margin="0,0,6,0" />
+                <TextBox x:Name="TargetBox" VerticalContentAlignment="Center"
+                         ToolTip="被控端的 overlay 地址(如 200:xxxx::1,可带端口)或可解析的节点名;不带端口时用会话端口 13381" />
+            </DockPanel>
+        </Border>
+
+        <Border Background="Black">
+            <local:RenderHost x:Name="RenderArea" />
+        </Border>
+    </DockPanel>
+</Window>

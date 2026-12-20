@@ -1,0 +1,6 @@
+<Application x:Class="Qingniao.Viewer.App"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- M2-T10:主控端入口。不带 StartupUri:无窗复测(带 headless 开关)不建任何窗口,窗口在 OnStartup 里按需创建。 -->
+    <Application.Resources />
+</Application>
