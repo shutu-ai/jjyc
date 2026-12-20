@@ -11,9 +11,10 @@ namespace Qingniao.ViewerCore.Decode;
 
 /// <summary>
 /// Media Foundation H.264 解码器(M2-T9):激活 in-box <c>Microsoft H264 Video Decoder MFT</c>(经 MFTEnumEx 按 CLSID 认领),
-/// 软 / 硬自动——解码不需要像编码那样探查:设备有视频能力(<see cref="ID3D11VideoDevice"/>)就绑 D3D 设备管理器,MFT 内部走 DXVA 硬解
-/// 并输出解码器表面上的 DXGI 纹理(零拷贝);设备没有视频能力(如 WARP)则不绑设备管理器,MFT 走软件解码,输出系统内存 NV12,
-/// 本类把它上传成设备上的独立 NV12 纹理。
+/// 软 / 硬自动——解码不需要像编码那样探查:设备有视频能力(<see cref="ID3D11VideoDevice"/>)就送出 D3D 设备管理器,MFT 据此走
+/// DXVA 硬解并输出解码器表面上的 DXGI 纹理(零拷贝);设备没有视频能力(如 WARP)则不送,MFT 走软件解码,输出系统内存 NV12,
+/// 本类把它上传成设备上的独立 NV12 纹理。<b>输出形态以 MFT 的输出流信息为准</b>(是否自备样本,
+/// <see cref="UsesHardwareDecode"/>),不以"是否送出了设备管理器"为准:送出而被拒时按软件输出路径处理,诊断不宣称硬解。
 /// <para><b>流式输入</b>(Step 3):逐帧 <c>ProcessInput</c>(SPS / PPS 在关键帧处带内,T6 已在两种编码器上实证,无需带外的序列头);
 /// 每次输入后把全部输出取尽(输出聚合):第一个输出随本次调用返回,多出的留给后续调用;一次输入带来多个输出时,新到的帧先进积压队列
 /// (攒帧,有界),按码流顺序继续喂。解码器内部另有线程处理输入,输出偶尔比输入晚约 1 ms 就绪——取输出时短暂重试,不让画面等到下一帧。首帧后 MFT 报 <c>MF_E_TRANSFORM_STREAM_CHANGE</c>:重新协商输出类型,从中读出画面尺寸
@@ -66,7 +67,7 @@ public sealed class MediaFoundationH264Decoder : IVideoDecoder
     private IMFActivate? _activate;
     private IMFTransform? _transform;
     private IMFDXGIDeviceManager? _deviceManager;
-    private bool _providesOutputSamples;
+    private DecoderOutputPath _outputPath;
     private int _outputBufferCapacity;
     private int _outputStride;
     private PictureGeometry _geometry;
@@ -114,8 +115,12 @@ public sealed class MediaFoundationH264Decoder : IVideoDecoder
         }
     }
 
-    /// <summary>是否绑定了 D3D 设备管理器(MFT 内部走 DXVA 硬解、输出解码器表面纹理);false = 软件解码 + 纹理上传。</summary>
-    public bool UsesHardwareDecode => _deviceManager is not null;
+    /// <summary>
+    /// 解码器是否自备输出样本(解码器表面上的 DXGI 纹理,硬解路径);false = 系统内存输出 + 纹理上传(软件路径)。
+    /// <b>以 MFT 的输出流信息为准</b>(<c>OutputStreamProvidesSamples</c>),不以"是否送出了设备管理器"为准:
+    /// 设备管理器被 MFT 拒绝时这里为 false,诊断不会宣称硬解(审查修复波 I-1)。
+    /// </summary>
+    public bool UsesHardwareDecode => _outputPath == DecoderOutputPath.DecoderSurfaces;
 
     /// <summary>画面宽度(像素;首帧输出前为 0)。</summary>
     public int PictureWidth => _geometry.Width;
@@ -200,13 +205,17 @@ public sealed class MediaFoundationH264Decoder : IVideoDecoder
             throw new DecoderException("MF_LOW_LATENCY=1 写入后回读值不是 1,设置未生效。");
         }
 
+        var deviceManagerSent = false;
         if (ViewerGraphicsDevice.HasVideoSupport(_device))
         {
-            // 实测:没有视频能力的设备(如 WARP)在这一步得到 E_NOINTERFACE——所以先查能力,再绑
+            // 实测:没有视频能力的设备(如 WARP)在 SET_D3D_MANAGER 这一步得到 E_NOINTERFACE——所以先查能力,再绑。
+            // Vortice 3.9.0 的 ProcessMessage / SetInputType / SetOutputType 是 void 绑定,失败即抛 SharpGenException
+            // (尖刺:WARP 上 ProcessMessage 抛 0x80004002;T6 靠捕获 SetOutputType 的异常否决候选),没有可被丢弃的 Result;
+            // 构造函数把它们统一包装成 DecoderException——设备管理器被拒不在这里被吞掉。
             _deviceManager = MediaFactory.MFCreateDXGIDeviceManager();
             _deviceManager.ResetDevice(_device).CheckError();
             _transform.ProcessMessage(TMessageType.MessageSetD3DManager, (nuint)_deviceManager.NativePointer);
-            _log.Info("H264 解码器已绑定 D3D 设备管理器:硬解,输出解码器表面纹理");
+            deviceManagerSent = true;
         }
         else
         {
@@ -219,7 +228,14 @@ public sealed class MediaFoundationH264Decoder : IVideoDecoder
         _transform.ProcessMessage(TMessageType.MessageNotifyBeginStreaming, 0);
         _transform.ProcessMessage(TMessageType.MessageNotifyStartOfStream, 0);
         RefreshStreamInfo();
-        _log.Info($"H264 解码器已就绪:MF_LOW_LATENCY=1;硬解={UsesHardwareDecode}");
+
+        // 输出形态与日志都以 MFT 实际声明的为准:送出了设备管理器不等于它被接受
+        if (deviceManagerSent && !UsesHardwareDecode)
+        {
+            _log.Warn("解码器收到了 D3D 设备管理器,但输出流信息仍是调用方提供样本:按系统内存输出 + 纹理上传(软件路径)处理");
+        }
+
+        _log.Info($"H264 解码器已就绪:MF_LOW_LATENCY=1;{(UsesHardwareDecode ? "解码器接受了 D3D 设备管理器,输出解码器表面纹理(硬解路径)" : "系统内存输出 + 纹理上传(软件路径)")}");
     }
 
     /// <summary>
@@ -266,10 +282,10 @@ public sealed class MediaFoundationH264Decoder : IVideoDecoder
     private void RefreshStreamInfo()
     {
         var outputInfo = _transform!.GetOutputStreamInfo(0);
-        _providesOutputSamples = (outputInfo.Flags & (int)OutputStreamInfoFlags.OutputStreamProvidesSamples) != 0;
-        if (!_providesOutputSamples)
+        _outputPath = H264DecodePrimitives.ResolveOutputPath((OutputStreamInfoFlags)outputInfo.Flags);
+        if (_outputPath == DecoderOutputPath.UploadedTexture)
         {
-            // 软解路径:输出样本由调用方提供(MFT 声明的尺寸偏小时按 BUFFERTOOSMALL 加倍)
+            // 软件路径:输出样本由调用方提供(MFT 声明的尺寸偏小时按 BUFFERTOOSMALL 加倍)
             _outputBufferCapacity = Math.Max(outputInfo.Size, MinimumOutputBuffer);
         }
     }
@@ -358,9 +374,9 @@ public sealed class MediaFoundationH264Decoder : IVideoDecoder
         for (var round = 0; round < MaxOutputRounds + OutputRetryDelaysMilliseconds.Length; round++)
         {
             var dataBuffer = new OutputDataBuffer { StreamID = 0 };
-            if (!_providesOutputSamples)
+            if (_outputPath == DecoderOutputPath.UploadedTexture)
             {
-                dataBuffer.Sample = H264DecodePrimitives.CreateOutputSample(_outputBufferCapacity);
+                dataBuffer.Sample = H264DecodePrimitives.CreateOutputSample(_outputBufferCapacity); // MFT 不自备样本:调用方提供
             }
 
             var result = _transform!.ProcessOutput(ProcessOutputFlags.None, 1, ref dataBuffer, out _);
@@ -421,13 +437,16 @@ public sealed class MediaFoundationH264Decoder : IVideoDecoder
         }
     }
 
-    /// <summary>把一个输出样本变成 <see cref="DecodedFrame"/>:硬解取样本自带的表面切片(零拷贝),软解上传为独立纹理。</summary>
+    /// <summary>
+    /// 把一个输出样本变成 <see cref="DecodedFrame"/>:MFT 自备样本(硬解路径)取样本自带的表面切片(零拷贝),
+    /// 调用方提供样本(软件路径)上传为独立纹理——按 <see cref="_outputPath"/>(MFT 声明的输出流信息)选择,不按是否送出了设备管理器。
+    /// </summary>
     private DecodedFrame TakeFrame(IMFSample sample)
     {
         var (captureTimestampTicks, keyFrame) = ResolveInput(sample.SampleTime);
         DecodedFrame frame;
         using var buffer = sample.ConvertToContiguousBuffer();
-        if (_deviceManager is not null)
+        if (_outputPath == DecoderOutputPath.DecoderSurfaces)
         {
             using var dxgiBuffer = buffer.QueryInterface<IMFDXGIBuffer>();
             var pointer = dxgiBuffer.GetResource(typeof(ID3D11Texture2D).GUID); // 独占引用,归返回的帧

@@ -8,6 +8,7 @@ using Qingniao.Core.Encode;
 using Qingniao.ViewerCore;
 using Qingniao.ViewerCore.Decode;
 using Vortice.DXGI;
+using Vortice.MediaFoundation;
 using Vortice.Direct3D11;
 
 namespace Qingniao.Tests;
@@ -371,5 +372,17 @@ public class DecoderTests
     {
         // wmcodecdsp.h:DECLSPEC_UUID("62CE7E72-4C71-4d20-B15D-452831A87D9D") CMSH264DecoderMFT
         Assert.Equal("62ce7e72-4c71-4d20-b15d-452831a87d9d", H264DecodePrimitives.InBoxDecoderClsid.ToString());
+    }
+
+    // ---------------------------------------------------------------- 输出形态的判定规则(审查修复波 I-1)
+
+    [Theory]
+    [InlineData(OutputStreamInfoFlags.OutputStreamWholeSamples | OutputStreamInfoFlags.OutputStreamSingleSamplePerBuffer | OutputStreamInfoFlags.OutputStreamFixedSampleSize, "UploadedTexture")]
+    [InlineData(OutputStreamInfoFlags.OutputStreamWholeSamples | OutputStreamInfoFlags.OutputStreamSingleSamplePerBuffer | OutputStreamInfoFlags.OutputStreamFixedSampleSize | OutputStreamInfoFlags.OutputStreamProvidesSamples, "DecoderSurfaces")]
+    public void OutputPath_FollowsWhatTheTransformDeclares_NotWhetherAManagerWasSent(OutputStreamInfoFlags outputFlags, string expected)
+    {
+        // 两行输入分别是尖刺实测的软解(不绑 / 被拒设备管理器)与硬解(接受了设备管理器)输出流标志:
+        // 输出形态只看 MFT 自己声明的是否自备样本——送出了设备管理器而 MFT 没接受时,仍是"调用方提供样本",不能去 QI 表面缓冲
+        Assert.Equal(expected, H264DecodePrimitives.ResolveOutputPath(outputFlags).ToString()); // internal 枚举按名字比对
     }
 }

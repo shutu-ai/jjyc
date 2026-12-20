@@ -17,6 +17,18 @@ namespace Qingniao.ViewerCore.Decode;
 internal readonly record struct PictureGeometry(int FrameWidth, int FrameHeight, int Width, int Height);
 
 /// <summary>
+/// 解码器输出的形态(M2-T9):<b>以 MFT 自己声明的输出流信息为准</b>(<c>OutputStreamInfoFlags</c>),不以"是否送出了设备管理器"为准。
+/// </summary>
+internal enum DecoderOutputPath
+{
+    /// <summary>MFT 自备输出样本:<c>OutputStreamProvidesSamples</c>;样本是解码器表面上的 DXGI 纹理(硬解路径,零拷贝)。</summary>
+    DecoderSurfaces,
+
+    /// <summary>输出样本由调用方提供,内容是系统内存 NV12;由解码器类上传为独立纹理(软件路径)。</summary>
+    UploadedTexture,
+}
+
+/// <summary>
 /// 解码侧的 Media Foundation 原语(M2-T9,解码唯一的互操作落点;与 T3 的 NoisePrimitives / T6 的 CodecApiInterop 同一思路):
 /// 常量取自 Windows SDK 10.0.26100 头文件,逐个注明出处;绑定层(Vortice.MediaFoundation 3.9.0)的原始调用集中在这里,
 /// <see cref="MediaFoundationH264Decoder"/> 只做编排。没有任何 DllImport:Step 0 核查 MFTEnumEx / IMFActivate / IMFTransform /
@@ -164,6 +176,15 @@ internal static class H264DecodePrimitives
         var apiCode = new Result(resultCode).ApiCode;
         return apiCode.Length > 0 ? $"0x{resultCode:X8}({apiCode})" : $"0x{resultCode:X8}";
     }
+
+    /// <summary>
+    /// 由输出流标志判定输出形态(审查修复波 I-1):只看 MFT 是否声明自备样本。送出了设备管理器而 MFT 没有接受时,输出流信息
+    /// 仍是"调用方提供样本"——此时必须走系统内存路径,不能去 QI 表面缓冲(那会以不相干的 E_NOINTERFACE 死在首帧),
+    /// 诊断也不能宣称硬解。实测两种形态的标志:<c>WholeSamples | SingleSamplePerBuffer | FixedSampleSize</c>(软解)与
+    /// 再加 <c>ProvidesSamples</c>(硬解)。
+    /// </summary>
+    public static DecoderOutputPath ResolveOutputPath(OutputStreamInfoFlags outputFlags) =>
+        outputFlags.HasFlag(OutputStreamInfoFlags.OutputStreamProvidesSamples) ? DecoderOutputPath.DecoderSurfaces : DecoderOutputPath.UploadedTexture;
 
     /// <summary>H.264 输入媒体类型(Annex B;不带帧尺寸——解码器从码流的 SPS 得到尺寸)。调用方负责释放。</summary>
     public static IMFMediaType CreateH264InputType()

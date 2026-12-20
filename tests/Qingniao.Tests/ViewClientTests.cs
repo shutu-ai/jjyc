@@ -719,4 +719,36 @@ public class ViewClientTests
         Assert.Equal(1, decoder.DisposeCount);
         Assert.Equal(1, presenter.DisposeCount);
     }
+
+    [Fact]
+    public async Task DuplicateOfABufferedFrame_IsDropped_AndTheSessionContinues()
+    {
+        var session = new FakeViewSession();
+        var decoder = new ScriptedDecoder();
+        var presenter = new FakePresenter();
+        var log = new RecordingLog();
+        var client = ViewerTestSupport.CreateWindowedClient(session, decoder, presenter, MillisecondClock.Create(), log);
+        var presented = new ConcurrentQueue<ulong>();
+        client.FramePresented += (_, args) => presented.Enqueue(args.FrameId);
+        var run = await ConnectAndRunAsync(client);
+
+        // 缺口未补时同一帧重复到达:重排缓冲按契约丢弃,不是会话级故障
+        session.EnqueueFrame(0, 1000, keyFrame: true, payload: [0]);
+        session.EnqueueFrame(2, 1066, payload: [2]);
+        session.EnqueueFrame(2, 1066, payload: [2]);
+        session.EnqueueFrame(1, 1033, payload: [1]);
+        await ViewerTestSupport.UntilAsync(() => presented.Count == 3, "3 帧呈现");
+
+        Assert.Equal(new ulong[] { 0, 1, 2 }, presented.ToArray());
+        Assert.Equal(new byte[] { 0, 1, 2 }, decoder.Seen.Select(frame => frame.Data[0]).ToArray()); // 解码器只见到一份帧 2
+        Assert.Equal(1, client.FramesDropped);
+        Assert.Null(client.SessionEndReason); // 不被误判成 connectionClosed
+        Assert.Equal(0, log.ErrorCount);
+
+        session.EnqueueFrame(3, 1099, payload: [3]); // 会话仍活着
+        await ViewerTestSupport.UntilAsync(() => presented.Count == 4, "帧 3 照常呈现");
+
+        await client.DisposeAsync();
+        await NoiseTestSupport.Within(run);
+    }
 }

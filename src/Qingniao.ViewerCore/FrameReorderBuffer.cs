@@ -92,6 +92,8 @@ internal sealed class FrameReorderBuffer
 
     /// <summary>
     /// 收到一帧:按 FrameId 归位,返回此刻可以按序呈现的帧(可能 0 个、1 个或多个——补齐缺口时连带放行其后连续的缓冲帧)。
+    /// <b>任何输入都不抛</b>:已越过 / 已放行的陈旧帧、重复帧丢弃并计入 <see cref="DroppedCount"/>;缺口未补时重复到达的帧
+    /// 以最新一次收到的为准(旧的一份同样计入丢弃数)。
     /// </summary>
     public IReadOnlyList<(FrameHeader Header, byte[] Payload)> Push(FrameHeader header, byte[] payload)
     {
@@ -111,9 +113,15 @@ internal sealed class FrameReorderBuffer
 
         if (frameId > next)
         {
-            if (_pending.Count == 0)
+            // 缺口还没补上时同一帧可能再次到达(T4 的交付语义不排除重复):已在缓冲里的同号帧丢旧的一份、以最新一次收到的为准,
+            // 计入丢弃数——绝不让它变成异常(审查修复波 I-2:首版在此对同号键 Add 会抛 ArgumentException)
+            if (_pending.Remove(frameId))
             {
-                _gapOpenedAt = _clock.Timestamp(); // 新缺口:从此刻开始计时
+                _droppedCount++;
+            }
+            else if (_pending.Count == 0)
+            {
+                _gapOpenedAt = _clock.Timestamp(); // 新缺口:从此刻开始计时(重复帧不重新开始计时)
             }
 
             _pending.Add(frameId, (header, payload));

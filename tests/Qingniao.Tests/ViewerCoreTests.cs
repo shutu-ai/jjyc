@@ -601,4 +601,45 @@ public class ViewerCoreTests
         Assert.Equal("InputAck", InputAckMessage.MessageType);
         Assert.Equal(InputAckMessage.MessageType, Qingniao.SessionHelper.HelperUplinkMessageTypes.InputAck);
     }
+
+    [Fact]
+    public void Reorder_DuplicateOfABufferedFrame_DropsTheOldCopy_KeepsTheLatest_AndDoesNotRestartTheGapClock()
+    {
+        var clock = MillisecondClock.Create();
+        var reorder = CreateReorder(clock);
+        var first = new byte[] { 2, 0x0A };
+        var latest = new byte[] { 2, 0x0B };
+
+        Assert.Equal(new ulong[] { 0 }, Ids(reorder.Push(Frame(0, keyFrame: true), [0])));
+        Assert.Empty(reorder.Push(Frame(2), first));
+        clock.Advance(40);
+
+        // 已在缓冲里的同号帧再次到达(T7 的"重复"在缺口未补时就会落在缓冲里):不抛,丢旧的一份、以最新一次收到的为准
+        Assert.Empty(reorder.Push(Frame(2), latest));
+        Assert.Equal(1, reorder.BufferedCount);
+        Assert.Equal(1, reorder.DroppedCount);
+        Assert.Equal(TimeSpan.FromMilliseconds(60), reorder.TimeUntilFlush()); // 缺口自第一次到达起计时,不因重复帧重新开始
+
+        var released = reorder.Push(Frame(1), [1]);
+        Assert.Equal(new ulong[] { 1, 2 }, Ids(released));
+        Assert.Same(latest, released[1].Payload); // 放行的是最新的一份
+        Assert.Equal(0, reorder.ResyncCount);
+    }
+
+    [Fact]
+    public void Reorder_DuplicateFillingTheGap_BehavesLikeTheFirstArrival()
+    {
+        var reorder = CreateReorder();
+
+        reorder.Push(Frame(0, keyFrame: true), [0]);
+        Assert.Empty(reorder.Push(Frame(3), [3]));
+        var released = reorder.Push(Frame(1), [1]);
+        Assert.Equal(new ulong[] { 1 }, Ids(released)); // 放行 1;2 仍缺
+
+        Assert.Empty(reorder.Push(Frame(1), [1])); // 已放行的 1 再到:陈旧帧
+        Assert.Equal(1, reorder.DroppedCount);
+        Assert.Equal(1, reorder.BufferedCount);
+        Assert.Equal(new ulong[] { 2, 3 }, Ids(reorder.Push(Frame(2), [2])));
+        Assert.False(reorder.HasPending);
+    }
 }
