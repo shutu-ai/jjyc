@@ -46,9 +46,12 @@ internal interface IHelperProcessApi
 /// 任一步失败都降级;两步都失败抛 <see cref="HelperLaunchException"/>。两条路径都经 <see cref="IHelperProcessApi"/> 缝,
 /// 测试以替身各自走通。</para>
 /// <para><b>进程参数</b>:命令行为 <c>"&lt;helperExePath&gt;" --pipe &lt;pipeName&gt; [--log &lt;logPath&gt;]</c>
-/// (T8:助手进程参数 --pipe;--log 为 M3A-T1 的可选日志落点,助手自行把 stdout/stderr 重定向到该文件——
-/// 2026-12 实测:STARTF_USESTDHANDLES 与 lpDesktop=winsta0\default 并用会使新进程以 0xC0000142 初始化失败,
-/// OS 级重定向与交互桌面二者不可兼得,故重定向交由助手进程自己完成,服务只经参数给定落点)。
+/// (T8:助手进程参数 --pipe;--log 为 M3A-T1 的可选日志落点,助手自行把 stdout/stderr 重定向到该文件。
+/// 2026-12 尖刺实测(dev 控制台进程经 CreateProcessW 以当前进程身份创建;CreateProcessAsUser 需服务特权,未实测):
+/// STARTF_USESTDHANDLES——文件句柄或匿名管道句柄、含/不含 PROC_THREAD_ATTRIBUTE_HANDLE_LIST、
+/// CREATE_NO_WINDOW 或 DETACHED_PROCESS、hStdInput NULL 或 NUL,各形态遍历——与 lpDesktop=winsta0\default 并用时,
+/// 新进程一律以 0xC0000142 初始化失败且输出零落盘;同一形态去掉 lpDesktop 即一切正常。lpDesktop 是把助手放进
+/// 交互桌面所必需,故 OS 级 stdio 重定向按此实测不可用,落点改经参数传递、由助手进程自行重定向)。
 /// 新进程不继承任何句柄(服务端的管道句柄、密钥文件句柄都不外泄),无窗口。</para>
 /// <para><b>安全边界</b>:助手只拿到管道名;私钥永远只在本服务进程内,助手不接触任何私钥。</para>
 /// <para><b>回收</b>:<see cref="StopAsync(Process, CancellationToken)"/> 结束整棵进程树(助手若再派生子进程一并回收),
@@ -139,15 +142,22 @@ public static class HelperLaunch
         return FinishLaunch(jobObject, fallbackProcess!, fallbackProcessId, log);
     }
 
-    /// <summary>创建成功后的收尾:挂入 Job object(可选)→ 由句柄包装为 <see cref="Process"/> → Job 所有权随助手退出释放。</summary>
+    /// <summary>创建成功后的收尾:挂入 Job object(可选)→ 由句柄包装为 <see cref="Process"/> → Job 所有权随助手退出释放。
+    /// 挂入失败(缝抛出,含 Win32 错误码)降级为无 Job 继续,Warn 带原因——OS 兜底不可用时操作者必须能查到为什么。</summary>
     private static Process FinishLaunch(IJobObjectSupport? jobObject, SafeProcessHandle processHandle, int processId, ILog log)
     {
         IDisposable? job = null;
         if (jobObject is not null)
         {
-            job = jobObject.TryAssignProcessToKillOnCloseJob(processHandle);
-            if (job is null)
-                log.Warn($"[helper-launch] 助手进程未能挂入 Job object,服务死亡时的 OS 兜底回收不可用(pid={processId})。");
+            try
+            {
+                job = jobObject.AssignProcessToKillOnCloseJob(processHandle);
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                log.Warn(
+                    $"[helper-launch] 助手进程未能挂入 Job object,服务死亡时的 OS 兜底回收不可用(pid={processId}):{exception.Message}");
+            }
         }
 
         var process = Attach(processHandle, processId);

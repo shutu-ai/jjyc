@@ -139,9 +139,11 @@ internal static class TestAccessToken
 [SupportedOSPlatform("windows")]
 internal sealed class FakeJobObjectSupport : IJobObjectSupport
 {
+    private const int ErrorAccessDenied = 5;
+
     private readonly bool _assignSucceeds = true;
 
-    /// <summary>按构造参数决定挂入是否「成功」(模拟 OS 拒绝:返回 null,降级为无 Job)。</summary>
+    /// <summary>按构造参数决定挂入是否「成功」(false = 模拟 OS 拒绝:抛带 Win32 错误码的异常,调用方降级记 Warn)。</summary>
     public FakeJobObjectSupport(bool assignSucceeds = true) => _assignSucceeds = assignSucceeds;
 
     /// <summary>挂入调用次数。</summary>
@@ -150,10 +152,12 @@ internal sealed class FakeJobObjectSupport : IJobObjectSupport
     /// <summary>「Job 句柄」被释放的次数(助手退出挂钩与显式释放都计入)。</summary>
     public int Disposals { get; private set; }
 
-    public IDisposable? TryAssignProcessToKillOnCloseJob(SafeProcessHandle processHandle)
+    public IDisposable AssignProcessToKillOnCloseJob(SafeProcessHandle processHandle)
     {
         AssignCalls++;
-        return _assignSucceeds ? new FakeJob(this) : null;
+        if (!_assignSucceeds)
+            throw new Win32Exception(ErrorAccessDenied, "模拟 OS 拒绝挂入 Job object(测试)");
+        return new FakeJob(this);
     }
 
     private sealed class FakeJob(FakeJobObjectSupport owner) : IDisposable

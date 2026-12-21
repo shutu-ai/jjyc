@@ -28,8 +28,7 @@ public sealed record HelperEndpointOptions
 
     /// <summary>
     /// 助手 stdout/stderr 的日志文件落点(M3A-T1):每次拉起求值一次(便于按日期轮替),经命令行 <c>--log</c> 开关
-    /// 交给助手进程、由助手自行重定向(2026-12 实测:OS 级 stdio 重定向与 WTS 路径必需的交互桌面互斥,
-    /// 见 HelperLaunch 类注释);null = 不落盘。
+    /// 交给助手进程、由助手自行重定向(2026-12 尖刺实测的形态与范围见 HelperLaunch 类注释);null = 不落盘。
     /// </summary>
     public Func<string>? HelperLogPathProvider { get; init; }
 }

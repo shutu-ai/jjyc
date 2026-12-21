@@ -277,7 +277,7 @@ public class HelperLaunchTests : IDisposable
         Assert.DoesNotContain(log.Warnings, line => line.Contains("Job object", StringComparison.Ordinal));
     }
 
-    /// <summary>(M3A-T1)挂入失败(OS 拒绝)不致命:降级为无 Job 继续拉起,并记 Warn。</summary>
+    /// <summary>(M3A-T1)挂入失败(OS 拒绝)不致命:降级为无 Job 继续拉起,Warn 带失败原因(含 Win32 错误码),不吞原因。</summary>
     [Fact]
     public void JobObjectAssignmentFailure_DegradesToPlainLaunch_WithWarn()
     {
@@ -288,7 +288,8 @@ public class HelperLaunchTests : IDisposable
         using var process = HelperLaunch.Launch(
             exe, PipeName, api, log, CancellationToken.None, jobObject: new FakeJobObjectSupport(assignSucceeds: false));
 
-        Assert.Contains(log.Warnings, line => line.Contains("Job object", StringComparison.Ordinal));
+        var warning = Assert.Single(log.Warnings, line => line.Contains("Job object", StringComparison.Ordinal));
+        Assert.Contains("模拟 OS 拒绝挂入", warning, StringComparison.Ordinal); // 缝抛出的原因(Win32Exception 消息)进了日志,不吞原因
         Assert.Equal(Environment.ProcessId, process.Id);
         Assert.Equal(["WTSQueryUserToken", "CreateProcess"], api.Calls); // 拉起流程照常走完(本例 WTS 不可用:直落降级路径)
     }
@@ -310,8 +311,7 @@ public class HelperLaunchTests : IDisposable
         })!;
         try
         {
-            var job = new WindowsJobObjectSupport().TryAssignProcessToKillOnCloseJob(parent.SafeHandle);
-            Assert.NotNull(job); // 真实 OS:普通子进程挂入必成(本测试进程的子进程不在其他 Job 里)
+            using var job = new WindowsJobObjectSupport().AssignProcessToKillOnCloseJob(parent.SafeHandle); // 真实 OS:普通子进程挂入必成,失败即抛
 
             // 等待「挂入后才派生」的子进程出现(cmd 尚在运行 → ping 是挂入后新建的,必然继承 Job 成员资格)
             var deadline = DateTime.UtcNow.AddSeconds(15);
@@ -324,7 +324,7 @@ public class HelperLaunchTests : IDisposable
             while (children.Length == 0 && DateTime.UtcNow < deadline);
             var child = Assert.Single(children);
 
-            job!.Dispose(); // 关闭 Job 句柄 = KILL_ON_JOB_CLOSE:服务死亡兜底回收的同型语义
+            job.Dispose(); // 关闭 Job 句柄 = KILL_ON_JOB_CLOSE:服务死亡兜底回收的同型语义
 
             await parent.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
             Assert.True(parent.HasExited);

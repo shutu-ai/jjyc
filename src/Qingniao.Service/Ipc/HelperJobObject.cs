@@ -14,15 +14,17 @@ public interface IJobObjectSupport
 {
     /// <summary>
     /// 新建 KILL_ON_JOB_CLOSE 的 Job object 并把进程挂入;返回的「Job 所有权」在助手退出后由调用方释放
-    /// (提前释放会终止仍在运行的助手:最后句柄关闭即终结 Job)。挂入失败返回 null(调用方降级为无 Job 并记 Warn);实现不得抛出。
+    /// (提前释放会终止仍在运行的助手:最后句柄关闭即终结 Job)。挂入失败<b>抛出</b>(含 Win32 错误码的异常),
+    /// 由调用方捕获、带着原因降级为无 Job 并记 Warn——失败原因必须可诊断,不得吞掉。
     /// </summary>
-    IDisposable? TryAssignProcessToKillOnCloseJob(SafeProcessHandle processHandle);
+    IDisposable AssignProcessToKillOnCloseJob(SafeProcessHandle processHandle);
 }
 
 /// <summary>
 /// <see cref="IJobObjectSupport"/> 的原生实现(kernel32,in-box):CreateJobObjectW(匿名)→
 /// SetInformationJobObject(JobObjectExtendedLimitInformation,LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)→
-/// AssignProcessToJobObject。任何一步失败都以 null 报告(调用方降级为无 Job 并记 Warn,不阻断拉起)。
+/// AssignProcessToJobObject。任何一步失败都以 <see cref="Win32Exception"/>(带 Win32 错误码)抛出,
+/// 由调用方捕获并带着原因降级记 Warn(不阻断拉起)。
 /// 返回的所有权包装在助手退出时释放;服务进程死亡时 OS 关闭其全部句柄,KILL_ON_JOB_CLOSE 随即终结孤儿助手(M3A-T1)。
 /// </summary>
 [SupportedOSPlatform("windows")]
@@ -32,17 +34,8 @@ internal sealed class WindowsJobObjectSupport : IJobObjectSupport
 
     private const uint JobObjectLimitKillOnJobClose = 0x0000_2000;
 
-    public IDisposable? TryAssignProcessToKillOnCloseJob(SafeProcessHandle processHandle)
-    {
-        try
-        {
-            return AssignToNewKillOnCloseJob(processHandle);
-        }
-        catch (Exception exception) when (exception is not OutOfMemoryException)
-        {
-            return null;
-        }
-    }
+    public IDisposable AssignProcessToKillOnCloseJob(SafeProcessHandle processHandle) =>
+        AssignToNewKillOnCloseJob(processHandle);
 
     private static IDisposable AssignToNewKillOnCloseJob(SafeProcessHandle processHandle)
     {

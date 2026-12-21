@@ -8,10 +8,12 @@ namespace Qingniao.SessionHelper;
 /// <see cref="Console.Out"/> / <see cref="Console.Error"/> 换成对该文件的<b>同步追加</b>写入(每行即开即关,
 /// 与服务端 FileConsoleLoggerProvider 同款落盘纪律:日志故障不得打断业务)。按日期轮替由服务在拉起时构造路径完成
 /// (<c>helper-&lt;date&gt;.log</c>);写入失败静默丢弃该行,绝不抛出到业务路径。
-/// <para>2026-12 实测裁定(记录于 M3A-T1 任务报告):服务侧 OS 级 stdio 重定向(STARTF_USESTDHANDLES)与 WTS 路径
-/// 必需的 <c>lpDesktop = winsta0\default</c> 并用会使新进程初始化失败(0xC0000142),OS 级重定向与交互桌面不可兼得——
-/// 故落点经命令行传递、由助手进程自行重定向。被 .NET 运行时在无控制台环境直接写 OS 级句柄的极早期输出
-/// (如进程初始化崩溃)不在此覆盖范围。</para>
+/// <para>为何由助手自行重定向(2026-12 尖刺实测,记录于 M3A-T1 任务报告;实测范围 = dev 控制台进程经
+/// CreateProcessW 以当前进程身份创建,CreateProcessAsUser 需服务特权未实测):STARTF_USESTDHANDLES
+/// ——文件/管道句柄、含/不含 HANDLE_LIST 属性表、CREATE_NO_WINDOW 或 DETACHED_PROCESS、hStdInput NULL/NUL
+/// 各形态遍历——与 lpDesktop=winsta0\default 并用时新进程一律以 0xC0000142 初始化失败且输出零落盘,
+/// 去掉 lpDesktop 即正常。lpDesktop 是把助手放进交互桌面所必需,故落点经命令行传递、由助手自行重定向。
+/// 被 .NET 运行时在无控制台环境直接写 OS 级句柄的极早期输出(如进程初始化崩溃)不在此覆盖范围。</para>
 /// </summary>
 [SupportedOSPlatform("windows")]
 internal static class HelperLogRedirect

@@ -476,8 +476,10 @@ public class QuicCarrierTests
         }
     }
 
-    /// <summary>会话对夹具:临时身份 + 回环端口 0(临时端口),测试结束统一释放。</summary>
-    private sealed class CarrierPair : IAsyncDisposable
+    /// <summary>
+    /// 会话对夹具(与 CarrierReverseDirectionTests 共用):临时身份 + 回环端口 0(临时端口),测试结束统一释放。
+    /// </summary>
+    internal sealed class CarrierPair : IAsyncDisposable
     {
         private CarrierPair(
             QuicSessionServer carrierServer,
