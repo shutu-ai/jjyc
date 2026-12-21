@@ -320,7 +320,8 @@ dotnet run --project src/Qingniao.Viewer -- --headless --address <overlay 地址
 
 - 两台同网段 Windows 真机;`.NET 10 SDK` + `tools/yggdrasil/` 就位(自备方式见前文 I2 节)。
   被控机若不想装 SDK:`dotnet publish -c Release` 出框架依赖发布、把输出目录拷过去,目标机只需
-  .NET 10 **运行时**(仓库未配置 self-contained 发布;要免运行时需自行 `-r win-x64 --self-contained`,未测)。
+  .NET 10 **运行时**(已实测方式:`dotnet publish src/Qingniao.Service -c Release -r win-x64 --self-contained true`,
+  输出含 Service 与 SessionHelper 双自包含 exe 及内置运行时,目标机免 .NET;2026-12-21 双机验收即用此方式,冒烟通过)。
 - **两侧都用默认配置(TUN 模式,管理员终端)**:mDNS 组网沿用 M1,查看端以 overlay 地址连接。
   `yggdrasilHeadless: true`(IfName:none)免管理员,但本机没有 TUN 网卡、overlay 地址不可路由
   (单机诊断用,目标改填 127.0.0.1 / 本机 LAN 地址)——双机验收别一侧 TUN 一侧 headless。
