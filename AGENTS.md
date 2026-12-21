@@ -1,4 +1,4 @@
-# AGENTS.md — 青鸟(qingniao)会话规则
+# AGENTS.md — jjyc 会话规则
 
 本项目所有会话(任何工具/任何协作者)必读必守。权威文档:设计文档
 `docs/superpowers/specs/2026-11-11-qingniao-design.md`——本文件与其冲突时以设计文档为准;
@@ -8,6 +8,10 @@
 
 去中心化 Windows 远程控制(受 UU 远程启发,clean-room 自研,不依赖厂商云)。
 C#/.NET 10 LTS 全栈,Yggdrasil v0.5.x 做 mesh 底座。
+项目名 jjyc(2026-12-21 起,原内部代号"青鸟/qingniao"已退役);**代码内部标识符
+(Qingniao 命名空间、管道名 `qingniao-helper-*`、mDNS 服务名 `_qingniao._udp`、
+身份目录 `%ProgramData%\Qingniao`)暂沿用历史名**——深度重命名涉及身份迁移与
+全量文件改动,为可选后续项;新代码/新文档一律用 jjyc。
 
 - 状态总览:`docs/milestones.md`(每期验收时更新)
 - 现行计划:`docs/superpowers/plans/`(经用户批准后执行)
