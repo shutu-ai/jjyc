@@ -51,6 +51,7 @@
 - **硬约束再审计**:A1 无厂商云 ✅ A2 端到端加密(Noise 唯一信任锚,QUIC 仅管道加密)✅ A3 中继只见密文 ✅ A4 未信任显式批准(TrustList+弹窗,refused 不落盘)✅ A5 clean-room ✅ A6 日志无屏幕内容/密钥(grep 审计,UnicodeText ToString 主动脱敏)✅ A7 in-box 优先+三例外有裁定(NSec/Vortice/MEL.Abstractions)✅
 - **验收清单(操作者执行)**:①全部 Live 套件(Capture×3——StaticScreen 需真实控制台会话,本会话曾报 DXGI_ERROR_UNSUPPORTED;Encoder;Decode;Input SendInput×5 'A';E2E——需管理员 TUN 或 opt-in QNG_E2E_LOOPBACK)②`--headless` 延迟复测记录数字 ③glass-to-glass 手工测量(README M2 章节)④防火墙规则实际添加/回滚演练
 - **验收记录(单机自连,2026-12-21)—— PASS**:①headless 30s:输入响应 RTT P50 1.06/P95 1.77/P99 127.8ms(93 样本;P99 尾刺系信任弹窗边界单样本)、解码段 P50 0.33ms(硬解路径首次运行实证:接受 D3D 设备管理器)、647 帧(21.6fps 均值,静止桌面差分出帧形态正确:间隔 P50 8.84ms 突发/P99 530ms 空闲)、WTS 降级拉起与管道 SID 验证与信任持久化实测生效、迟到答复不采纳(首次 30s 被弹窗占满,Y 迟到被弃——T7 修复行为实测正确)②窗口模式:P50 1.2/P95 2.1ms,fps 80-120(活跃操作),鼠标注入点击穿透实证(渲染区点击激活真实桌面窗口=注入链路工作),信任持久化后重连不弹窗,断开 Active→Idle 干净+助手回收 ③已知自指边界实测:单机自控键盘文字投递不可验证(注入去向真实前台;查看端前台时防回环吞字)——键盘验收归双机;改进项入积压:headless 计时宜自 Active 起算(弹窗占满测量窗的摩擦)
+- **验收记录(合成 Live 套件,2026-12-21)—— PASS 5/5**:EncoderLive 2/2(硬编逐候选否决链实证:VP9 输出类型不符/H265 E_FAIL/QSV H264 绑定成功)+ DecodeLive 3/3(硬编产流→硬解 30 帧首帧 7.44ms 其余 P50 0.12ms→交换链呈现段 P50 0.62ms)。**发现并修复 T9 初版 Live 测试缺陷 1 项**:IsHardwareEncoder 断言时机违背惰性绑定契约(Configure 后即断言恒 false)——首跑即暴露,断言移至首帧编码后(`4713180`);非 Live 门 930/930 保持
 - **待验收(剩余)**:Live 测试套件单跑(Encoder/Decode 合成可代理执行;Capture/Input/E2E 需操作者)、双机 LAN(README runbook 6 步)、glass-to-glass(单机变体或双机完整形态)、防火墙演练
 
 ## M3 IPv4 打洞 + 两档邀请码 + 锁屏/UAC 注入 — ⬜ 未开始
