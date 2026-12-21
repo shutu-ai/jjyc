@@ -133,7 +133,32 @@ internal sealed class DesktopDuplicationSession : IDuplicationSession
     /// 建立一份完整的桌面复制会话。失败抛 <see cref="DesktopCaptureException"/>(携带原生结果码与处置提示),
     /// 失败路径上已取得的全部原生对象均已释放。
     /// </summary>
+    /// <remarks>
+    /// 2026-12-21 验收实测:进程启动后首次 <c>DuplicateOutput1</c> 可能瞬态报 DXGI_ERROR_UNSUPPORTED
+    /// (DPI 上下文/驱动暖机切换所致,数秒内自发恢复;带活动画面的重试即成功)。对该结果码限量重试
+    /// (500ms / 1000ms 退避),其他结果码(E_ACCESSDENIED 等)语义不同,不重试。
+    /// </remarks>
     public static DesktopDuplicationSession Create(ILog log, TimeProvider timeProvider)
+    {
+        const int unsupported = unchecked((int)0x887A0004); // DXGI_ERROR_UNSUPPORTED
+        const int maxAttempts = 3;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return CreateOnce(log, timeProvider);
+            }
+            catch (DesktopCaptureException ex)
+                when (ex.ResultCode == unsupported && attempt < maxAttempts)
+            {
+                var delay = TimeSpan.FromMilliseconds(500 * attempt); // 500ms / 1000ms
+                log.Warn($"桌面复制会话建立瞬态失败(DXGI_ERROR_UNSUPPORTED,{delay.TotalMilliseconds:F0}ms 后第 {attempt + 1}/{maxAttempts} 次尝试):{ex.Message}");
+                Thread.Sleep(delay);
+            }
+        }
+    }
+
+    private static DesktopDuplicationSession CreateOnce(ILog log, TimeProvider timeProvider)
     {
         IDXGIFactory1? factory = null;
         IDXGIAdapter1? adapter = null;
