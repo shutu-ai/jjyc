@@ -30,6 +30,13 @@ public sealed class CaptureLiveTests : IDisposable
     private readonly ITestOutputHelper _output;
     private readonly RecordingLog _log = new();
 
+    /// <summary>
+    /// 同一显示输出的 Desktop Duplication 会话互斥:xunit.runner.visualstudio 3.x 不保证同类测试串行
+    /// (2026-12-21 验收实测:三场景并发启动,后两个 DuplicateOutput1 得 DXGI_ERROR_UNSUPPORTED),
+    /// 以此类静态信号量强制串行(验收执行口径:三个场景顺序跑)。
+    /// </summary>
+    private static readonly SemaphoreSlim DesktopDupGate = new(1, 1);
+
     public CaptureLiveTests(ITestOutputHelper output) => _output = output;
 
     public void Dispose()
@@ -52,8 +59,31 @@ public sealed class CaptureLiveTests : IDisposable
     [Trait("Category", "Live")]
     public async Task ChangingScreen_FramesFlowAtPrimaryResolution_TimestampsIncrease()
     {
-        // 尽力把测试进程声明为 Per-Monitor-V2 DPI 感知(已被宿主先行定型时会失败,忽略):
-        // 会话助手(T8)应在进程启动时做同样声明;DPI 不感知的进程里 DXGI 的桌面坐标会被虚拟化(本机实测 2560x1440 → 1707x960)
+        await DesktopDupGate.WaitAsync();
+        try
+        {
+            await ChangingScreenCore();
+        }
+        finally
+        {
+            DesktopDupGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// 进程级 Per-Monitor-V2 DPI 感知声明(幂等,已定型时静默失败)。
+    /// 2026-12-21 验收实测:DPI 不感知进程里 DuplicateOutput1 直接报 DXGI_ERROR_UNSUPPORTED
+    /// (2560×1440 缩放显示;DesktopDuplicationSession.Create 抛 UNSUPPORTED)——采集 Live 测试
+    /// 与采集会话建立前必须先声明。进程级粘滞,首个调用方定型后全进程生效。
+    /// </summary>
+    private static void EnsureProcessDpiAwareness()
+    {
+        SetProcessDpiAwarenessContext(new nint(-4)); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;失败被忽略(已定型)
+    }
+
+    private async Task ChangingScreenCore()
+    {
+        EnsureProcessDpiAwareness();
         var processDpiSet = SetProcessDpiAwarenessContext(new nint(-4)) != nint.Zero;
         var (screenWidth, screenHeight) = PrimaryScreenPixels();
         _output.WriteLine($"主屏分辨率(GetSystemMetrics,线程级 DPI 感知)={screenWidth}x{screenHeight};进程级 DPI 感知设置={(processDpiSet ? "成功" : "未生效(宿主已定型)")}");
@@ -106,37 +136,62 @@ public sealed class CaptureLiveTests : IDisposable
     [Trait("Category", "Live")]
     public async Task StaticScreen_TimeoutReturnsNullWithoutThrowing_DistinctFromRealFailure()
     {
-        await using var capture = new DesktopDuplicationCapture(_log);
-        await capture.StartAsync(CancellationToken.None);
-        using var first = await capture.WaitFrameAsync(TimeSpan.FromSeconds(3), CancellationToken.None);
-        Assert.NotNull(first); // 复制接口建立后的首帧立即可得
-
-        var timeouts = 0;
-        var changes = 0;
-        var stopwatch = Stopwatch.StartNew();
-        while (stopwatch.Elapsed < TimeSpan.FromSeconds(3))
+        await DesktopDupGate.WaitAsync();
+        try
         {
-            using var frame = await capture.WaitFrameAsync(TimeSpan.FromMilliseconds(200), CancellationToken.None);
-            if (frame is null)
-            {
-                timeouts++;
-            }
-            else
-            {
-                changes++;
-            }
+            await StaticScreenCore();
         }
+        finally
+        {
+            DesktopDupGate.Release();
+        }
+    }
 
-        _output.WriteLine($"静止采样 3s:{timeouts} 次超时(null)、{changes} 次画面变化;计数器:超时={capture.TimeoutCount} 超时告警={capture.TimeoutWarnCount} 重建={capture.RebuildCount} 重建失败={capture.RebuildFailureCount}");
+    private async Task StaticScreenCore()
+    {
+        EnsureProcessDpiAwareness();
+        // 2026-12-21 验收实测:Intel iGPU 桌面完全静止时 DuplicateOutput1 报 DXGI_ERROR_UNSUPPORTED(省电态),
+        // 先以动画窗口保持桌面活跃完成会话建立,取得首帧后再停止动画进入静止采样(与产品真实使用形态一致)
+        var animation = ScreenAnimation.Start();
+        try
+        {
+            await using var capture = new DesktopDuplicationCapture(_log);
+            await capture.StartAsync(CancellationToken.None);
+            using var first = await capture.WaitFrameAsync(TimeSpan.FromSeconds(3), CancellationToken.None);
+            Assert.NotNull(first); // 复制接口建立后的首帧立即可得
+            animation.Dispose();
 
-        Assert.True(timeouts >= 3, $"3 秒静止采样只有 {timeouts} 次超时返回 null(画面变化 {changes} 次);请在桌面完全静止时重跑"); // 超时 = null,不是异常
-        Assert.Equal(timeouts, capture.TimeoutCount);
-        Assert.Equal(0, capture.TimeoutWarnCount); // 3s 未满 5s:不告警
-        Assert.Equal(0, capture.RebuildCount); // 与真故障区分:无会话失效
-        Assert.Equal(0, capture.RebuildFailureCount);
-        Assert.Equal(0, _log.ErrorCount);
-        Assert.Equal(0, _log.WarnCount);
-        Assert.Equal(1 + changes, capture.FrameCount);
+            var timeouts = 0;
+            var changes = 0;
+            var stopwatch = Stopwatch.StartNew();
+            while (stopwatch.Elapsed < TimeSpan.FromSeconds(3))
+            {
+                using var frame = await capture.WaitFrameAsync(TimeSpan.FromMilliseconds(200), CancellationToken.None);
+                if (frame is null)
+                {
+                    timeouts++;
+                }
+                else
+                {
+                    changes++;
+                }
+            }
+
+            _output.WriteLine($"静止采样 3s:{timeouts} 次超时(null)、{changes} 次画面变化;计数器:超时={capture.TimeoutCount} 超时告警={capture.TimeoutWarnCount} 重建={capture.RebuildCount} 重建失败={capture.RebuildFailureCount}");
+
+            Assert.True(timeouts >= 3, $"3 秒静止采样只有 {timeouts} 次超时返回 null(画面变化 {changes} 次);请在桌面完全静止时重跑"); // 超时 = null,不是异常
+            Assert.Equal(timeouts, capture.TimeoutCount);
+            Assert.Equal(0, capture.TimeoutWarnCount); // 3s 未满 5s:不告警
+            Assert.Equal(0, capture.RebuildCount); // 与真故障区分:无会话失效
+            Assert.Equal(0, capture.RebuildFailureCount);
+            Assert.Equal(0, _log.ErrorCount);
+            Assert.Equal(0, _log.WarnCount);
+            Assert.Equal(1 + changes, capture.FrameCount);
+        }
+        finally
+        {
+            animation.Dispose();
+        }
     }
 
     // ---------------------------------------------------------------- (3) 锁屏场景
@@ -149,45 +204,70 @@ public sealed class CaptureLiveTests : IDisposable
     [Trait("Category", "Live")]
     public async Task LockScreen_TimeoutPathIsQuiet_RecoversAfterUnlock_SessionSurvives()
     {
-        await using var capture = new DesktopDuplicationCapture(_log);
-        await capture.StartAsync(CancellationToken.None);
-        using var beforeLock = await capture.WaitFrameAsync(TimeSpan.FromSeconds(3), CancellationToken.None);
-        Assert.NotNull(beforeLock);
-
-        if (!LockWorkStation())
+        await DesktopDupGate.WaitAsync();
+        try
         {
-            Assert.Fail($"LockWorkStation 失败:Win32 错误 {Marshal.GetLastWin32Error()}");
+            await LockScreenCore();
         }
-
-        // 锁定阶段:等待"连续 5s 超时"告警出现(上限 40s),期间每次等待都必须安静返回
-        var lockWatch = Stopwatch.StartNew();
-        while (capture.TimeoutWarnCount == 0 && lockWatch.Elapsed < TimeSpan.FromSeconds(40))
+        finally
         {
-            var locked = await capture.WaitFrameAsync(TimeSpan.FromMilliseconds(500), CancellationToken.None);
-            using (locked) { }
+            DesktopDupGate.Release();
         }
+    }
 
-        _output.WriteLine($"锁定后 {lockWatch.Elapsed.TotalSeconds:F1}s 出现首个超时告警;计数器:超时={capture.TimeoutCount} 超时告警={capture.TimeoutWarnCount} 重建={capture.RebuildCount} 重建失败={capture.RebuildFailureCount}");
-
-        Assert.True(capture.TimeoutWarnCount >= 1, "锁定 40s 内未出现连续超时告警(画面在锁定期间仍在更新?)");
-        Assert.Equal(0, _log.ErrorCount); // 超时路径安静:无 Error
-
-        // 解锁阶段:操作者在 3 分钟内解锁后应恢复出帧
-        var unlockWatch = Stopwatch.StartNew();
-        CaptureFrame? recovered = null;
-        while (recovered is null && unlockWatch.Elapsed < TimeSpan.FromMinutes(3))
+    private async Task LockScreenCore()
+    {
+        EnsureProcessDpiAwareness();
+        // 同静止场景:先以动画窗口保持桌面活跃完成会话建立(Intel iGPU 静止态 DuplicateOutput1 报 UNSUPPORTED),
+        // 首帧取得后停止动画再锁屏(锁定桌面天然静止,超时路径即被触发)
+        var animation = ScreenAnimation.Start();
+        try
         {
-            recovered = await capture.WaitFrameAsync(TimeSpan.FromSeconds(1), CancellationToken.None);
-        }
+            await using var capture = new DesktopDuplicationCapture(_log);
+            await capture.StartAsync(CancellationToken.None);
+            using var beforeLock = await capture.WaitFrameAsync(TimeSpan.FromSeconds(3), CancellationToken.None);
+            Assert.NotNull(beforeLock);
+            animation.Dispose();
 
-        using (recovered)
+            if (!LockWorkStation())
+            {
+                Assert.Fail($"LockWorkStation 失败:Win32 错误 {Marshal.GetLastWin32Error()}");
+            }
+
+            // 锁定阶段:等待"连续 5s 超时"告警出现(上限 40s),期间每次等待都必须安静返回
+            var lockWatch = Stopwatch.StartNew();
+            while (capture.TimeoutWarnCount == 0 && lockWatch.Elapsed < TimeSpan.FromSeconds(40))
+            {
+                var locked = await capture.WaitFrameAsync(TimeSpan.FromMilliseconds(500), CancellationToken.None);
+                using (locked) { }
+            }
+
+            _output.WriteLine($"锁定后 {lockWatch.Elapsed.TotalSeconds:F1}s 出现首个超时告警;计数器:超时={capture.TimeoutCount} 超时告警={capture.TimeoutWarnCount} 重建={capture.RebuildCount} 重建失败={capture.RebuildFailureCount}");
+
+            Assert.True(capture.TimeoutWarnCount >= 1, "锁定 40s 内未出现连续超时告警(画面在锁定期间仍在更新?)");
+            Assert.Equal(0, _log.ErrorCount); // 超时路径安静:无 Error
+
+            // 解锁阶段:操作者在 3 分钟内解锁后应恢复出帧
+            var unlockWatch = Stopwatch.StartNew();
+            CaptureFrame? recovered = null;
+            while (recovered is null && unlockWatch.Elapsed < TimeSpan.FromMinutes(3))
+            {
+                recovered = await capture.WaitFrameAsync(TimeSpan.FromSeconds(1), CancellationToken.None);
+            }
+
+            using (recovered)
+            {
+                _output.WriteLine($"解锁后 {unlockWatch.Elapsed.TotalSeconds:F1}s 恢复出帧;尺寸 {(recovered is null ? "-" : $"{recovered.Width}x{recovered.Height}")};计数器:帧={capture.FrameCount} 重建={capture.RebuildCount} 重建失败={capture.RebuildFailureCount}");
+                Assert.NotNull(recovered); // 解锁后恢复出帧、会话未崩(3 分钟内无帧 = 失败)
+                Assert.Equal((beforeLock.Width, beforeLock.Height), (recovered.Width, recovered.Height));
+            }
+
+            Assert.Equal(0, _log.ErrorCount);
+        }
+        finally
         {
-            _output.WriteLine($"解锁后 {unlockWatch.Elapsed.TotalSeconds:F1}s 恢复出帧;尺寸 {(recovered is null ? "-" : $"{recovered.Width}x{recovered.Height}")};计数器:帧={capture.FrameCount} 重建={capture.RebuildCount} 重建失败={capture.RebuildFailureCount}");
-            Assert.NotNull(recovered); // 解锁后恢复出帧、会话未崩(3 分钟内无帧 = 失败)
-            Assert.Equal((beforeLock.Width, beforeLock.Height), (recovered.Width, recovered.Height));
+            animation.Dispose();
         }
-
-        Assert.Equal(0, _log.ErrorCount);
     }
 
     // ---------------------------------------------------------------- Win32 辅助

@@ -297,9 +297,31 @@ public sealed class DesktopDuplicationCapture : IDesktopCapture
             var session = _session;
             if (session is null)
             {
-                if (rebuilds >= MaxRebuildsPerWait || NowTicks() < _rebuildNotBeforeTicks)
+                // 重建预算耗尽/冷却期内不再立即返回 null:分片阻塞等待到冷却到期或调用方截止
+                // (2026-12-21 锁屏验收实测:立即 null 会让调用方以 ~5000 次/秒空转烧 CPU);
+                // 无限等待调用方保持既有语义——冷却边界即返回 null(调用方自行决定重试节奏)。
+                if (rebuilds >= MaxRebuildsPerWait)
                 {
-                    return RecordTimeout(waitStart);
+                    if (infinite || NowTicks() >= deadline || BlockUntil(deadline, cancellationToken))
+                    {
+                        return RecordTimeout(waitStart);
+                    }
+
+                    continue; // 到达冷却/截止边界:回到循环重试或按超时收口
+                }
+
+                var cooldownRemainingTicks = _rebuildNotBeforeTicks - NowTicks();
+                if (cooldownRemainingTicks > 0)
+                {
+                    var blockUntilTicks = infinite
+                        ? _rebuildNotBeforeTicks
+                        : (deadline < _rebuildNotBeforeTicks ? deadline : _rebuildNotBeforeTicks);
+                    if (infinite || BlockUntil(blockUntilTicks, cancellationToken))
+                    {
+                        return RecordTimeout(waitStart);
+                    }
+
+                    continue; // 冷却到期:重试重建
                 }
 
                 rebuilds++;
@@ -345,6 +367,42 @@ public sealed class DesktopDuplicationCapture : IDesktopCapture
                 return new WaitOutcome(frame, Stopped: false);
             }
         }
+    }
+
+    /// <summary>
+    /// 分片阻塞等待到目标时刻(目标与当前时钟差值按时长处理,FakeClock 下同样成立):
+    /// 每片不超过 <see cref="MaxAcquireSlice"/>,停止/取消即时响应。返回 true = 时长耗尽(到达目标),
+    /// false = 停止或取消被请求(调用方走停止/取消收口)。
+    /// </summary>
+    private bool BlockUntil(long targetTicks, CancellationToken cancellationToken)
+    {
+        var remainingTicks = targetTicks - NowTicks();
+        if (remainingTicks <= 0)
+        {
+            return true;
+        }
+
+        var remaining = ToTimeSpan(remainingTicks);
+        while (remaining > TimeSpan.Zero)
+        {
+            if (_stopCts.IsCancellationRequested || cancellationToken.IsCancellationRequested)
+            {
+                return false;
+            }
+
+            var slice = Min(MaxAcquireSlice, remaining);
+            var signaled = WaitHandle.WaitAny(
+                [_stopCts.Token.WaitHandle, cancellationToken.WaitHandle],
+                slice);
+            if (signaled is 0 or 1)
+            {
+                return false; // 停止/取消:由调用点收口
+            }
+
+            remaining -= slice;
+        }
+
+        return true;
     }
 
     private WaitOutcome RecordTimeout(long waitStart)
