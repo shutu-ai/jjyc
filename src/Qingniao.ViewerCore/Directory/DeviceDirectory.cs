@@ -23,21 +23,38 @@ namespace Qingniao.ViewerCore.Directory;
 /// <see cref="Changed"/> 在目录内部锁内同步触发:处理器必须快速返回、不得阻塞;mDNS 接收线程上
 /// 尤其如此。同线程重入目录成员(如 <see cref="Snapshot"/>)安全(Monitor 可重入),跨线程等待
 /// 目录锁会死锁——GUI 消费方应转发到自己的调度器。</para>
+/// <para><b>容量与驱逐(健壮性底线,防无鉴权 LAN 输入无界增长)</b>:清扫(30s 步长)时移除
+/// 「Offline 且 LastSeen 超过驱逐期限(默认 7 天,可注入)」的条目;条目数达容量上限(默认
+/// 512,可注入)时,新指纹先驱逐「最旧 LastSeen 的 Offline 条目」腾位(同刻按指纹序定稳),
+/// 无 Offline 可逐则<b>拒绝新条目</b>(最后一个手段,待清扫腾位后下次通告再入)。
+/// 移除不经 <see cref="Changed"/> 通知(事件形状无「移除」语义),消费方以下一次
+/// <see cref="Snapshot"/> 为准;驱逐与拒绝均置脏落盘,devices.json 随之收缩。</para>
 /// <para><b>生命周期</b>:同一时刻至多一个活动期(未 Stop 时重复 Start 抛
-/// <see cref="InvalidOperationException"/>);Stop 后可再次 Start(目录自身无状态残留、可重启,
-/// 供 T10 网卡变更后重建发现实例时复用);Stop 退订 + 冲刷排程中的落盘;
-/// Dispose = Stop + 置释放标志,幂等。</para>
+/// <see cref="InvalidOperationException"/>);Stop 退订 + 冲刷排程中的落盘;
+/// Dispose = Stop + 置释放标志,幂等。<b>网卡变更后的重建模式(T10 生产形态)= Dispose 本目录
+/// + 以新发现实例构造新目录</b>——构造即从 devices.json 重播种,状态不丢;对同一实例 Stop 后
+/// Start 仅重新订阅构造时注入的同一 discovery 实例,该实例若已 Stop 将静默失效(mDNS 库限制),
+/// 不属支持场景。</para>
 /// </remarks>
 public sealed class DeviceDirectory : IAsyncDisposable
 {
     /// <summary>默认离线判定时长:距最近通告 90s 即 Offline(可构造注入)。</summary>
     public static readonly TimeSpan DefaultOfflineAfter = TimeSpan.FromSeconds(90);
 
+    /// <summary>默认驱逐期限:Offline 且 LastSeen 超过 7 天的条目在清扫时整体移除(可构造注入)。</summary>
+    public static readonly TimeSpan DefaultEvictionAfter = TimeSpan.FromDays(7);
+
+    /// <summary>默认条目容量上限:防无界增长(可构造注入);超出先逐最旧 Offline,无则拒绝新条目。</summary>
+    public const int DefaultCapacity = 512;
+
     /// <summary>周期清扫步长:30s。</summary>
     internal static readonly TimeSpan SweepStep = TimeSpan.FromSeconds(30);
 
-    /// <summary>落盘节流窗:变更后 1s 批量写一次。</summary>
+    /// <summary>落盘节流快窗:字段/状态变化后 1s 批量写一次。</summary>
     internal static readonly TimeSpan PersistDelay = TimeSpan.FromSeconds(1);
+
+    /// <summary>落盘节流慢窗:仅 LastSeen 刷新(mDNS 周期重通告)时,降低常驻写放大。</summary>
+    internal static readonly TimeSpan RefreshPersistDelay = TimeSpan.FromSeconds(60);
 
     private readonly object _gate = new();
     private readonly IMdnsDiscovery _discovery;
@@ -46,16 +63,20 @@ public sealed class DeviceDirectory : IAsyncDisposable
     private readonly string _ownFingerprint;
     private readonly TimeSpan _offlineAfter;
     private readonly Dictionary<string, Peer> _peers = []; // key: 归一化指纹(小写)
+    private readonly TimeSpan _evictionAfter;
+    private readonly int _capacity;
     private ITimer? _sweepTimer;
     private ITimer? _persistTimer;
     private bool _dirty;
     private bool _persistScheduled;
+    private bool _persistFast;
     private bool _started;
     private bool _disposed;
 
     /// <summary>
     /// 目录内某条目发生变化(新建/合并/离线/显示名消歧变化)时触发,携带该条目变更后的完整快照。
-    /// 在目录内部锁内同步触发(线程契约见 remarks);每次状态变化恰好一次,离线清扫批量变化时逐条触发。
+    /// 在目录内部锁内同步触发(线程契约见 remarks);<b>仅 LastSeen 刷新(mDNS 周期重通告)不触发</b>
+    /// ——GUI 关心状态与字段,非时刻;条目的移除(驱逐)不经本事件,以下一次 <see cref="Snapshot"/> 为准。
     /// </summary>
     public event EventHandler<DeviceEntry>? Changed;
 
@@ -68,15 +89,19 @@ public sealed class DeviceDirectory : IAsyncDisposable
     /// <param name="store">devices.json 存储(测试注入临时路径)。</param>
     /// <param name="ownFingerprint">自身服务身份指纹(per 机):命中者不入目录(本机过滤)。</param>
     /// <param name="offlineAfter">离线判定时长;null = <see cref="DefaultOfflineAfter"/>(90s)。</param>
+    /// <param name="evictionAfter">驱逐期限:Offline 且 LastSeen 超过它即移除;null = <see cref="DefaultEvictionAfter"/>(7 天)。</param>
+    /// <param name="capacity">条目容量上限;null = <see cref="DefaultCapacity"/>(512)。</param>
     /// <exception cref="ArgumentNullException">任一必注入依赖为 null。</exception>
     /// <exception cref="ArgumentException">自身指纹不是 16 个十六进制字符。</exception>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="offlineAfter"/> 非正。</exception>
+    /// <exception cref="ArgumentOutOfRangeException">时长参数非正或容量非正。</exception>
     public DeviceDirectory(
         IMdnsDiscovery discovery,
         TimeProvider clock,
         DeviceStore store,
         string ownFingerprint,
-        TimeSpan? offlineAfter = null)
+        TimeSpan? offlineAfter = null,
+        TimeSpan? evictionAfter = null,
+        int? capacity = null)
     {
         ArgumentNullException.ThrowIfNull(discovery);
         ArgumentNullException.ThrowIfNull(clock);
@@ -84,7 +109,11 @@ public sealed class DeviceDirectory : IAsyncDisposable
         _ownFingerprint = TryNormalizeFingerprint(ownFingerprint)
             ?? throw new ArgumentException("自身指纹应为 16 个十六进制字符。", nameof(ownFingerprint));
         _offlineAfter = offlineAfter ?? DefaultOfflineAfter;
+        _evictionAfter = evictionAfter ?? DefaultEvictionAfter;
+        _capacity = capacity ?? DefaultCapacity;
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(_offlineAfter, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(_evictionAfter, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(_capacity, 0);
         _discovery = discovery;
         _clock = clock;
         _store = store;
@@ -180,10 +209,11 @@ public sealed class DeviceDirectory : IAsyncDisposable
             }
 
             MergePeer(fingerprint, e);
+            MarkDirty(immediate: false); // LastSeen 刷新也置脏(慢窗),保落盘新鲜度
             var changed = CollectChangedEntries();
             if (changed.Count > 0)
             {
-                MarkDirty();
+                MarkDirty(immediate: true); // 字段/状态变化提速到快窗
                 foreach (var entry in changed)
                 {
                     Changed?.Invoke(this, entry);
@@ -199,6 +229,11 @@ public sealed class DeviceDirectory : IAsyncDisposable
         var now = _clock.GetUtcNow();
         if (!_peers.TryGetValue(fingerprint, out var peer))
         {
+            if (_peers.Count >= _capacity && !TryEvictForCapacitySlot())
+            {
+                return; // 容量满且无 Offline 可逐:拒绝新条目(最后一个手段),待清扫腾位后下次通告再入
+            }
+
             _peers[fingerprint] = new Peer
             {
                 RawName = announcement.NodeName,
@@ -237,8 +272,9 @@ public sealed class DeviceDirectory : IAsyncDisposable
     }
 
     /// <summary>
-    /// 周期清扫(锁内,30s 单发自续):LastSeen 超过 OfflineAfter 的在线条目标 Offline。
-    /// 离线条目仍列出(在线状态可见),名字碰撞随之延续。
+    /// 周期清扫(锁内,30s 单发自续):LastSeen 超过 OfflineAfter 的在线条目标 Offline;
+    /// Offline 且 LastSeen 超过驱逐期限的条目整体移除(内存与 devices.json 同步收缩,
+    /// 不经 Changed 通知)。离线条目在期限内仍列出(在线状态可见),名字碰撞随之延续。
     /// </summary>
     private void OnSweepTick(object? state)
     {
@@ -258,10 +294,20 @@ public sealed class DeviceDirectory : IAsyncDisposable
                 }
             }
 
-            var changed = CollectChangedEntries();
-            if (changed.Count > 0)
+            var evicted = _peers
+                .Where(pair => pair.Value.State == DevicePresence.Offline
+                    && now - pair.Value.LastSeen >= _evictionAfter)
+                .Select(pair => pair.Key)
+                .ToArray();
+            foreach (var fingerprint in evicted)
             {
-                MarkDirty();
+                _peers.Remove(fingerprint);
+            }
+
+            var changed = CollectChangedEntries();
+            if (changed.Count > 0 || evicted.Length > 0)
+            {
+                MarkDirty(immediate: true);
                 foreach (var entry in changed)
                 {
                     Changed?.Invoke(this, entry);
@@ -272,37 +318,76 @@ public sealed class DeviceDirectory : IAsyncDisposable
         }
     }
 
-    /// <summary>与上次发布态比较,收集发生变化的条目并更新发布态(锁内;新条目必发)。</summary>
+    /// <summary>与上次发布态比较,收集发生变化的条目并更新发布态(锁内;新条目必发)。
+    /// LastSeen 单独刷新不算变化(不触发 Changed),但发布态仍推进到最新。</summary>
     private List<DeviceEntry> CollectChangedEntries()
     {
         var changed = new List<DeviceEntry>();
         foreach (var (fingerprint, peer) in _peers)
         {
             var entry = BuildEntry(fingerprint, peer);
-            if (!Equals(peer.Published, entry))
+            if (DiffersBeyondLastSeen(peer.Published, entry))
             {
-                peer.Published = entry;
                 changed.Add(entry);
             }
+
+            peer.Published = entry;
         }
 
         return changed;
     }
 
+    /// <summary>发布态是否在 LastSeen 之外还有差异(新条目 Published 为 null 必算差异)。</summary>
+    private static bool DiffersBeyondLastSeen(DeviceEntry? published, DeviceEntry entry) =>
+        published is null
+        || published.Name != entry.Name
+        || published.SessionPort != entry.SessionPort
+        || published.OverlayAddress != entry.OverlayAddress
+        || published.State != entry.State
+        || !published.LanEndpoints.SequenceEqual(entry.LanEndpoints);
+
+    /// <summary>容量满时驱逐一个「最旧 LastSeen 的 Offline 条目」(同刻按指纹序定稳)腾出槽位;
+    /// 无 Offline 可逐返回 false。</summary>
+    private bool TryEvictForCapacitySlot()
+    {
+        var victim = _peers
+            .Where(pair => pair.Value.State == DevicePresence.Offline)
+            .OrderBy(pair => pair.Value.LastSeen)
+            .ThenBy(pair => pair.Key, StringComparer.Ordinal)
+            .FirstOrDefault();
+        if (victim.Key is null)
+        {
+            return false;
+        }
+
+        _peers.Remove(victim.Key);
+        MarkDirty(immediate: true);
+        return true;
+    }
+
     // ------------------------------------------------------------ 落盘节流
 
-    /// <summary>变更发生(锁内):置脏并按 1s 节流排程批量写(窗口内多次变更合并为一次写)。</summary>
-    private void MarkDirty()
+    /// <summary>变更发生(锁内):置脏并按节流窗排程批量写(窗口内多次变更合并为一次写)。
+    /// 快窗(1s)用于字段/状态变化;慢窗(60s)用于仅 LastSeen 刷新,降低常驻写放大;
+    /// 慢窗在途时到来的快窗变更把排程提速到快窗。</summary>
+    private void MarkDirty(bool immediate)
     {
         _dirty = true;
         if (_persistScheduled)
         {
+            if (immediate && !_persistFast)
+            {
+                _persistFast = true;
+                _persistTimer!.Change(PersistDelay, Timeout.InfiniteTimeSpan);
+            }
+
             return;
         }
 
         _persistScheduled = true;
+        _persistFast = immediate;
         _persistTimer ??= _clock.CreateTimer(OnPersistTick, this, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-        _persistTimer.Change(PersistDelay, Timeout.InfiniteTimeSpan);
+        _persistTimer.Change(immediate ? PersistDelay : RefreshPersistDelay, Timeout.InfiniteTimeSpan);
     }
 
     /// <summary>落盘定时器回调(线程池):锁内取整快照,锁外写文件(持锁不做 I/O)。</summary>
@@ -312,6 +397,7 @@ public sealed class DeviceDirectory : IAsyncDisposable
         lock (_gate)
         {
             _persistScheduled = false;
+            _persistFast = false;
             if (!_dirty || _disposed)
             {
                 return;
@@ -324,7 +410,7 @@ public sealed class DeviceDirectory : IAsyncDisposable
         TrySave(entries, "落盘失败(下次变更将重试)");
     }
 
-    /// <summary>冲刷排程中的变更(StopAsync 调用):有脏数据即同步写一次,不再等 1s 窗口。</summary>
+    /// <summary>冲刷排程中的变更(StopAsync 调用):有脏数据即同步写一次,不再等节流窗。</summary>
     private void FlushPendingPersist()
     {
         IReadOnlyList<DeviceEntry>? entries;
@@ -337,6 +423,7 @@ public sealed class DeviceDirectory : IAsyncDisposable
 
             _dirty = false;
             _persistScheduled = false;
+            _persistFast = false;
             entries = BuildPersistSnapshot();
         }
 
@@ -420,7 +507,7 @@ public sealed class DeviceDirectory : IAsyncDisposable
             var state = entry.State == DevicePresence.Online && now - entry.LastSeen >= _offlineAfter
                 ? DevicePresence.Offline
                 : entry.State;
-            _peers[fingerprint] = new Peer
+            var peer = new Peer
             {
                 RawName = entry.Name,
                 SessionPort = entry.SessionPort,
@@ -429,6 +516,8 @@ public sealed class DeviceDirectory : IAsyncDisposable
                 LastSeen = entry.LastSeen,
                 State = state,
             };
+            peer.Published = BuildEntry(fingerprint, peer); // 载入即发布态,首扫/首合并不发无谓 Changed
+            _peers[fingerprint] = peer;
         }
     }
 

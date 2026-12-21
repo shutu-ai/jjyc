@@ -1,4 +1,7 @@
 using System.Net;
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using Qingniao.Core.Security;
 using Qingniao.LinkManager;
 using Qingniao.ViewerCore.Directory;
 
@@ -12,7 +15,9 @@ namespace Qingniao.Tests;
 /// <item>(c) 同名不同指纹:两条并存不覆盖,显示名碰撞加「-&lt;fp 前 4&gt;」后缀;</item>
 /// <item>(d) 假时钟推进 90s(30s 步长清扫)→ Offline;再通告 → Online(离线后重通告按新地址重置端点集);</item>
 /// <item>(e) 自身服务指纹过滤:本机通告不进目录;</item>
-/// <item>(f) devices.json 落盘往返逐字段相等 + 受限 ACL 断言;目录变更节流 1s 批量写、StopAsync 冲刷;</item>
+/// <item>(f) devices.json 落盘往返逐字段相等 + 受限 ACL 断言(AclFile.HasFullControlAcl:文件与其所在
+/// 目录均须禁继承三主体 FullControl);目录变更节流 1s 批量写、StopAsync 冲刷;</item>
+/// <item>容量与驱逐:超驱逐期限的 Offline 条目清扫移除;容量满先逐最旧 Offline、无 Offline 拒绝新条目;</item>
 /// <item>无指纹通告(T3 归一为 null)跳过,不成条。</item>
 /// </list>
 /// </summary>
@@ -21,6 +26,7 @@ public class DeviceDirectoryTests : IDisposable
     private const string OwnFingerprint = "ffffffffffffffff";
     private const string FingerprintA = "0123456789abcdef";
     private const string FingerprintB = "fedcba9876543210";
+    private const string FingerprintC = "1111111111111111";
 
     private readonly string _tempDir;
     private readonly FakeTimeProvider _clock = new();
@@ -325,6 +331,7 @@ public class DeviceDirectoryTests : IDisposable
     }
 
     [Fact]
+    [SupportedOSPlatform("windows")] // ACL 状态断言为 Windows 专属 API(项目硬约束:Windows-only)
     public async Task Directory_WritesDevicesJson_ThroughInjectedStore()
     {
         var filePath = Path.Combine(_tempDir, "wired.json");
@@ -336,6 +343,11 @@ public class DeviceDirectoryTests : IDisposable
         _clock.Advance(TimeSpan.FromSeconds(1));
 
         Assert.True(File.Exists(filePath));
+        // 受限 ACL 断言(简报 (f)):devices.json 文件与其所在目录均须禁继承、三主体 FullControl
+        Assert.True(AclFile.HasFullControlAcl(filePath), "devices.json 文件须为受限 ACL");
+        Assert.True(
+            AclFile.HasFullControlAcl(new DirectoryInfo(_tempDir).GetAccessControl()),
+            "devices.json 所在目录须为受限 ACL");
         var loaded = store.Load();
         var entry = Assert.Single(loaded);
         Assert.Equal(FingerprintA, entry.Fingerprint);
@@ -411,9 +423,12 @@ public class DeviceDirectoryTests : IDisposable
     }
 
     [Fact]
-    public async Task Restart_AfterStop_ResumesSubscription()
+    public async Task StartAsync_AfterStopAsync_ResubscribesSameDiscovery_InstanceLevelMechanicsOnly()
     {
-        // T10 消费形态:网卡变更后目录可 Stop → (重建发现实例) → Start,无需新目录
+        // 仅钉实例级 Start/Stop 机械行为(退订后能再订阅同一 discovery 实例,重复启动护栏生效)。
+        // 注意:这不是 T10 的生产重建形态——discovery 注入后不可换,若其已 Stop 则再 Start 会静默
+        // 失效(mDNS 库限制)。T10 的正确形态 = Dispose 本目录 + 以新发现实例构造新目录
+        // (构造自动从 devices.json 重播种),见 DeviceDirectory 类注释「生命周期」。
         await using var directory = NewDirectory();
         directory.StartAsync();
         _discovery.Fire(Peer(FingerprintA, "PC-A", "192.168.1.10"));
@@ -423,7 +438,66 @@ public class DeviceDirectoryTests : IDisposable
 
         _discovery.Fire(Peer(FingerprintB, "PC-B", "192.168.1.20"));
 
-        Assert.Equal(2, directory.Snapshot().Count); // 重启后退订/订阅均生效
+        Assert.Equal(2, directory.Snapshot().Count); // 退订/再订阅均生效
+    }
+
+    [Fact]
+    public async Task EvictionAfter_DropsStaleOfflineEntries()
+    {
+        var directory = new DeviceDirectory(
+            _discovery, _clock, _store, OwnFingerprint,
+            offlineAfter: TimeSpan.FromSeconds(30),
+            evictionAfter: TimeSpan.FromSeconds(45));
+        await using (directory)
+        {
+            var changed = new List<DeviceEntry>();
+            directory.Changed += (_, entry) => changed.Add(entry);
+            directory.StartAsync();
+            _discovery.Fire(Peer(FingerprintA, "PC-A", "192.168.1.10"));
+
+            AdvanceOneSweep(_clock, 1); // t30:超 offlineAfter → Offline,仍在驱逐期限内 → 列出
+            var entry = Assert.Single(directory.Snapshot());
+            Assert.Equal(DevicePresence.Offline, entry.State);
+
+            AdvanceOneSweep(_clock, 1); // t60:LastSeen 距今 60s ≥ 45s → 整体移除
+            Assert.Empty(directory.Snapshot());
+            // 移除不经 Changed 通知:事件里只有 t30 的 Offline 转变
+            Assert.Equal(DevicePresence.Offline,
+                Assert.Single(changed, e => e.Fingerprint == FingerprintA && e.State == DevicePresence.Offline).State);
+        }
+    }
+
+    [Fact]
+    public async Task CapacityCap_EvictsOldestOfflineFirst_RefusesNewWhenNoOffline()
+    {
+        var directory = new DeviceDirectory(
+            _discovery, _clock, _store, OwnFingerprint,
+            offlineAfter: TimeSpan.FromSeconds(30),
+            capacity: 2);
+        await using (directory)
+        {
+            var changed = new List<DeviceEntry>();
+            directory.Changed += (_, entry) => changed.Add(entry);
+            directory.StartAsync();
+            _discovery.Fire(Peer(FingerprintA, "PC-A", "192.168.1.10"));
+            _discovery.Fire(Peer(FingerprintB, "PC-B", "192.168.1.20"));
+            Assert.Equal(2, directory.Snapshot().Count);
+
+            _discovery.Fire(Peer(FingerprintC, "PC-C", "192.168.1.30")); // 容量满且全在线 → 拒绝新条目
+            Assert.Equal(2, directory.Snapshot().Count);
+            Assert.DoesNotContain(changed, e => e.Fingerprint == FingerprintC);
+            Assert.DoesNotContain(directory.Snapshot(), e => e.Fingerprint == FingerprintC);
+
+            AdvanceOneSweep(_clock, 1); // t30:A、B 转 Offline(真变化,先广播)
+            Assert.All(directory.Snapshot(), e => Assert.Equal(DevicePresence.Offline, e.State));
+
+            _discovery.Fire(Peer(FingerprintC, "PC-C", "192.168.1.30")); // 有 Offline 可逐:逐最旧(A、B 同刻,按指纹序逐 A)
+            var snapshot = directory.Snapshot();
+            Assert.Equal(2, snapshot.Count);
+            Assert.DoesNotContain(snapshot, e => e.Fingerprint == FingerprintA); // 最旧 Offline 被逐
+            Assert.Single(snapshot, e => e.Fingerprint == FingerprintB);
+            Assert.Single(snapshot, e => e.Fingerprint == FingerprintC && e.State == DevicePresence.Online);
+        }
     }
 
     // ------------------------------------------------------- 助手与假件
