@@ -10,6 +10,14 @@
 
 **Spec:** 用户指令(2026-12-21):"M3A LAN Decentralized Remote Desktop"十条产品要求 + 九条验收目标(全文见本计划「产品要求对照」);`docs/superpowers/specs/2026-11-11-qingniao-design.md` §10(发现优先级、诚实出路)、§11(M2 行已验收,LAN 口径)、§12(UI 形态裁定:主控 WPF、被控端服务+托盘)、§13(无人值守边界)。暂停计划:`2026-12-21-m3-punch-invites-lockscreen.md`(其 T1/T2/T9 折叠为本计划 T1/T2;打洞、两档邀请码、锁屏注入继续暂停)。
 
+## 审批记录(2026-12-21)
+
+APPROVAL=CONDITIONAL_PASS(BASELINE=a2a741d,EXECUTION_MODE=SUBAGENT_SDD)。
+
+六项裁定:①单进程统一 GUI=APPROVED;②Hardcodet.NotifyIcon.Wpf=APPROVED;③System.ServiceProcess.ServiceBase=APPROVED;④Inno Setup 6=APPROVED;⑤指纹校验+名称钉扎=APPROVED_WITH_REMEDIATION(首信与设备身份绑定按下述修订补强);⑥无人值守边界=分阶段批准(本期 17 任务允许暂不支持锁屏画面;完整 LAN 正式版本须解决授权锁屏远控后方可进入 M3B)。
+
+九条修订要求已逐条补入对应任务文本(标注「审批修订」):T4(身份模型口径)、T6(授权主体)、T7(撤销语义完整化)、T8(TOFU 显式确认)、T9(会话直接交付+超时不互扰)、T11(基础操作体验)、T12(文案同步)、T13(安全边界)、T14(防火墙最小权限+身份保留)、T17 与验收矩阵 M2/M14(六方向+资源指标)。主目标:LAN 内日常可用的去中心化远控;禁止为局部指标钻牛角尖、禁止为公网功能过度设计;及时清理被替代实现与无效代码。单元测试通过不得替代真实业务验收;交付后停止,不自动启动跨 NAT 开发。
+
 ## 基线调查结论(2026-12-21,计划依据)
 
 已核实的事实(全部有代码/验收记录出处):
@@ -164,6 +172,7 @@ Wave 6:            T17 三机验收+M2 回归+安全审计(依全部)
 **Interfaces:**
 - Consumes: T3 `PeerDiscovered`(含指纹);`IMdnsDiscovery`(查看端进程自持一个实例);T2 `AclFile`
 - Produces: `DeviceDirectory`:构造注入 `IMdnsDiscovery`、`TimeProvider`、`DeviceStore`、自身指纹(过滤本机);`void StartAsync/StopAsync`——订阅 `PeerFound` 去重合入(同指纹更新地址/LastSeen/名字;同名字不同指纹并存各自成条,显示名碰撞加 `…-<fp 前 4>` 后缀);周期清扫(默认 30s 步长):`LastSeen` 超过 `OfflineAfter`(默认 90s,可注入)→ State=Offline;**同名换绑规则:既有名字绑了别的指纹 → 新指纹自成新条目,不覆盖**(Review Focus 1);`event EventHandler<DeviceEntry>? Changed`;`IReadOnlyList<DeviceEntry> Snapshot()`;落盘:变更节流 1s 批量写 devices.json
+- 审批修订(身份模型口径):设备目录条目主键与本机过滤一律以**被控端服务身份指纹**为准(per 机,`%ProgramData%`);查看端用户身份(per 用户,`%LocalAppData%`)不进目录、不参与本机过滤——过滤只比自身服务身份指纹,两套身份不得混用,避免本机过滤失效与身份混淆;显示名取 mDNS 实例名,不承担身份语义(身份=指纹,名字可撞)
 - Produces: `NetworkChangeSupervisor`:`event EventHandler? NetworkChanged`(≥2s 节流合并),`StartAsync/StopAsync`——T5(服务侧重通告)与 T10(查看端重建 mDNS 实例)共同消费
 - Produces: `DevicePresence { Online, Offline }`
 
@@ -205,6 +214,7 @@ Wave 6:            T17 三机验收+M2 回归+安全审计(依全部)
 - Produces: `TrustIpcServer`:管道 DACL = SYSTEM + Administrators + Interactive(禁继承,沿 `BuildPipeSecurity`);连接时核验客户端进程令牌用户 SID ∈ 允许集合(**无 PID 钉扎**——托盘是任意用户进程;首条消息后模拟复核沿 `HelperConnection` 先例);多客户端串行处理(一次一个询问,同时新客户端排队);消息 = JSON 行(沿 `HelperPipeCodec` 行协议):`{"v":1,"type":"trust-request","requestId":"<guid>","fingerprint":"…","proposedName":"…","timeoutSeconds":60}` / 应答 `{"v":1,"type":"trust-answer","requestId":"…","approved":true|false}`
 - Produces: `TrustBroker`(: `TrustPromptDelegate` 语义):询问发出 → 等托盘客户端连上(attach 窗口默认 2s,可注入)→ 连上则经管道送询问等应答(协调器超时照旧);**attach 窗口内无客户端:控制台形态回落 `ConsoleTrustPrompt`,服务形态(无控制台)立即返回 false 并记日志**(Review Focus 4);每询问/应答记审计日志(指纹、应答、客户端 SID,无内容)
 - Produces: 审计口径:批准/拒绝/超时/通道不可用四类结果全落日志
+- 审批修订(授权主体):信任审批与信任管理的合法授权主体 = **本机交互登录用户**(管道连接经 SID 核验);服务自身(SYSTEM)不代答审批;同机其他用户会话的 SID 拒绝;每条审计记录落应答方 SID,授权争议据此追溯
 
 - [ ] **Step 1: 写失败测试**——(a) fake 托盘客户端(同用户真实管道)连上 → 收到询问 JSON → 回 approved=true → `AskAsync` 返回 true 且 TrustList 落盘;(b) 拒绝路径 false 且不落盘(协调器既有语义);(c) attach 窗口无客户端:注入 fake console source → 询问走控制台;(d) 服务形态标志位(`HasConsole=false`)→ 立即 false 且日志含"拒绝";(e) 身份核验:非允许 SID 客户端(测试内构造)被拒并计数;(f) 迟到应答(requestId 不符)被忽略;(g) 协调器集成:`TrustBroker` 替换后 `UnknownFingerprint_GetsTrustPrompt…` 既有测试族全绿
 - [ ] **Step 2: 跑确认失败**
@@ -224,6 +234,7 @@ Wave 6:            T17 三机验收+M2 回归+安全审计(依全部)
 - Produces: 命令(请求-响应,JSON 行):`{"type":"trust-list"}` → `{"type":"trust-list-result","trusted":[{"fingerprint","displayName"}],"denied":[…]}`;`{"type":"revoke","fingerprint"}` → 等价 `TrustList.Deny`(trusted→denied,既有语义);`{"type":"undeny","fingerprint"}` → `TrustList.Udeny`(denied 移除 → unknown);`{"type":"rename","fingerprint","displayName"}` → 改显示名;每命令一个 `{"type":"ok"|"error","message"?}` 应答;错误含未知指纹/非法指纹格式/写盘失败
 - Produces: `TrustList.Undeny(string fingerprint)`——denied 中无该指纹时抛 `ArgumentException`(与 Trust/Deny 同口径),成功即落盘
 - 授权口径:管道允许主体(交互用户)即可管理——与控制台 Y/N 同级信任;每命令记审计日志。(安全审计点,记入 T17)
+- 审批修订(撤销语义完整化):`revoke` = `TrustList.Deny` **且终止该指纹的活动会话**(协调器新增按指纹断开入口,审计记「撤销+会话终止」);撤销后新连接被拒 + 活动会话被终止,二者同时成立;T12 文案同步修改
 
 - [ ] **Step 1: 写失败测试**——(a) `Undeny`:denied→移除→Classify=Unknown,落盘往返;(b) Undeny 不存在的指纹 → ArgumentException;(c) 四命令经真实管道往返(fake 客户端),错误路径逐条;(d) 并发:命令与 `Classify`(协调器线程)并发无死锁、快照一致
 - [ ] **Step 2: 跑确认失败**
@@ -244,7 +255,7 @@ Wave 6:            T17 三机验收+M2 回归+安全审计(依全部)
 - Produces: `NoiseFingerprintMismatchException`(对端实测指纹未通过发起方校验;携带实测指纹;语义同 `IdentityRejectedException`:不重试)
 - Produces: `QuicSessionClient.ConnectAsync(EndPoint, NodeIdentity, NoiseInitiatorOptions, CancellationToken)`——会话确立路径与既有完全一致(握手→流建立→Hello),仅校验点替换
 - Produces: `KnownHostsStore`:`TryGet(string deviceName, out string fingerprint)`、`Record(string deviceName, string fingerprint)`、`Rename(string oldName, string newName)`;JSON 形状 `{"version":1,"entries":[{"name","fingerprint","firstTrustedAt"}]}`,损坏 fail-closed 抛异常(GUI 捕获后禁连 + 呈现)
-- 钉扎规则(安全语义,安全审计重点):①握手实测指纹 ≠ mDNS TXT 声称指纹(声称存在时)→ 拒绝(Review Focus 1);②`KnownHosts` 有该设备名且指纹不同 → 拒绝,GUI 提示"设备身份变化,需显式重新信任"(重新信任 = 用户在 GUI 显式确认后 `Record` 覆盖);③首连(无名下记录)→ 允许并 `Record`(TOFU 锚点 = 被控端人工审批,见 T6);④同指纹换名(设备改名)→ GUI 提示确认后 `Rename` 迁移,不重复询问被控端
+- 钉扎规则(安全语义,安全审计重点):①握手实测指纹 ≠ mDNS TXT 声称指纹(声称存在时)→ 拒绝(Review Focus 1);②`KnownHosts` 有该设备名且指纹不同 → 拒绝,GUI 提示"设备身份变化,需显式重新信任"(重新信任 = 用户在 GUI 显式确认后 `Record` 覆盖);③首连(无名下记录)→ **必须经主控端 GUI 显式确认对端身份**(设备名+指纹核对,T11 首连提示框)后方可 `Record`;不得仅依据未经认证的 mDNS 信息自动建立信任(TOFU 双锚点:被控端人工审批 T6 + 主控端显式确认 T11;mDNS TXT 仅为候选与核对信息,不作信任依据);④同指纹换名(设备改名)→ GUI 提示确认后 `Rename` 迁移,不重复询问被控端
 
 - [ ] **Step 1: 写失败测试**——(a) 发起方免预置:真 QUIC 对端握手,verifier 收到实测指纹 true → 会话可用、`Crypto.RemoteFingerprint` 一致;(b) verifier false → 抛 `NoiseFingerprintMismatchException`,对端会话/连接清理,无半成品;(c) ExpectedFingerprint 与 Verify 同给/都不给 → `ArgumentException`;(d) 既有 `ExpectedFingerprint` 全部用例回归不变;(e) Store 往返 + 损坏 fail-closed + ACL 断言;(f) 钉扎规则 ①②④ 纯函数级单测(规则表驱动)
 - [ ] **Step 2: 跑确认失败**
@@ -264,6 +275,7 @@ Wave 6:            T17 三机验收+M2 回归+安全审计(依全部)
 - Produces: `enum ConnectPathKind { LanV4, LanV6, Overlay }`;`record EndpointCandidate(IPEndPoint EndPoint, ConnectPathKind Path)`;`record DialResult(IPEndPoint Used, ConnectPathKind Path, string ActualFingerprint, TimeSpan Elapsed)`;`record PlanOutcome` 失败态:`Unreachable`(逐候选结果列表)、`VerifyFailed(NoiseFingerprintMismatchException)`、`IdentityRejected`、`Cancelled`——诚实分类,无虚假成功
 - Produces: `ConnectPlanner.DialAsync(DeviceEntry device, NodeIdentity identity, Func<string, bool> verifyFingerprint, TimeSpan totalBudget, CancellationToken ct) → DialResult`——候选顺序:目录 LAN 端点(v4 先于 v6)→ overlay;候选缺失跳过;总预算默认 15s,单候选 ≥3s(预算按候选数均分,下限 3s);每候选内部沿 `ViewConnection` 重试语义(身份拒/校验失败即中断不换下一候选——安全失败不漂移);成功即返回所用路径
 - 免指纹语义:`verifyFingerprint` 由调用方(GUI,T11)依 T8 钉扎规则构造;`--headless` 命令行路径维持显式指纹(既有 `ViewerOptions.ExpectedRemoteFingerprint` 不动)
+- 审批修订(会话交付与超时口径):①拨号成功确立的会话必须直接交付调用方(DialResult 携带既有会话句柄或 DialAsync 返回已确立会话,ViewerSession 复用之)——禁止「试连成功后丢弃、Viewer 再重拨一次」,重复连接会触发对端重复审批;②预算与人工确认不互扰:首连(无信任记录,预期触发 T6 审批)时 totalBudget 自动抬升为 审批超时 60s+10s 裕量,等待对端人工审批期间不得按网络超时截断;审批拒绝/超时/Denied 退避按诚实分类返回
 
 - [ ] **Step 1: 写失败测试**——(a) 候选顺序与逐候选试连顺序(fake dialer 序列断言);(b) 首候选成功 → 不试后续,Path=LanV4;(c) 首候选超时 → 预算内继续次候选;(d) 全部失败 → `Unreachable` 携带逐候选结果;(e) 校验失败在首候选 → 中断不漂移,`VerifyFailed`;(f) 预算耗尽 → `Unreachable` 且耗时 ≤ 预算+容差;(g) 单候选预算下限 3s 生效
 - [ ] **Step 2: 跑确认失败**
@@ -308,6 +320,7 @@ Wave 6:            T17 三机验收+M2 回归+安全审计(依全部)
 - Consumes: T4 目录快照/事件、T9 `ConnectPlanner`、T8 `KnownHostsStore`+钉扎规则、既有 `ViewerSession`/`RenderHost`/状态条
 - Produces: 设备列表行:名称、指纹前 8 位、在线圆点、信任徽章(trusted via `KnownHosts`)、末次路径;操作:双击/「连接」;连接流程:目录条目 → 钉扎校验(T8 规则表)→ `ConnectPlanner.DialAsync` → 首 连提示框(设备名+指纹核对文案,确认后 `Record`)→ `ViewerSession.ConnectAsync`(既有)→ 会话视图(渲染区/状态条沿用,M2 全部交互不变);失败态按 `PlanOutcome` 分类呈现(诚实文案:不可达/身份校验失败/被拒)
 - 会话视图返回按钮 → 断开(既有 `DisconnectAsync` 语义)→ 列表页
+- 审批修订(基础操作体验):会话视图必须具备①渲染区宽高比保持(按源分辨率 letterbox,不拉伸变形);②窗口缩放(窗口尺寸变化时视图等比缩放);③键鼠焦点丢失后的状态释放——查看端失焦(切窗/最小化)即释放全部按下态(修饰键/鼠标键)并暂停注入,重新聚焦恢复,杜绝卡键卡标
 - 信任询问弹窗期间(对端正在审批本机)状态条沿用 M2「等待对方批准」文案
 
 - [ ] **Step 1: 写失败测试(视图模型)**——(a) 目录事件 → 列表刷新(排序:在线在前,名次之);(b) 连接命令状态机:Idle→Connecting(显示候选路径)→Active/Failed(分类文案);(c) 首连确认流:确认后才 `Record` + 继续;拒绝则中止且不落盘;(d) 指纹变化条目连接 → 阻断 + 显式重新信任入口
@@ -325,7 +338,7 @@ Wave 6:            T17 三机验收+M2 回归+安全审计(依全部)
 **Interfaces:**
 - Consumes: T7 命令(经 `TrustPromptClient` 同管道扩展客户端方法:`Task<IReadOnlyList<TrustEntryDto>> ListAsync()`、`RevokeAsync(fp)`、`UndenyAsync(fp)`、`RenameAsync(fp, name)`)
 - Produces: 窗口两列(受信/拉黑),行操作:撤销(→拉黑,二次确认)、解除拉黑(→未知)、改名;本机指纹 prominently 显示(带外核对锚点);服务不可达时禁用并提示
-- 安全呈现:撤销=立即生效(对端下次握手即拒),文案说明"正在进行的会话不受影响,新连接被拒"
+- 安全呈现:撤销=立即生效(新连接握手即拒,**活动会话同步终止**——T7 审批修订语义),文案「撤销立即生效:新连接被拒,正在进行的会话被终止」
 
 - [ ] **Step 1: 写失败测试(视图模型 + fake IPC)**——列表加载、撤销二次确认后调用、解除拉黑、改名、服务不可达禁用态
 - [ ] **Step 2: 跑确认失败**
@@ -348,6 +361,7 @@ Wave 6:            T17 三机验收+M2 回归+安全审计(依全部)
 - 语义:SCM 启动 30s 内必须报告 RUNNING(组合快速返回,ygg 等慢启动放后台——天然满足,T5 降级保证 ygg 慢不阻塞);停止 → cts.Cancel + 既有优雅收尾(活动会话 shutdown);服务形态强制 `SessionPort` 监听 `[::]`(默认)、强制文件日志、横幅全部转日志
 - **依赖裁定(用户可否决)**:`System.ServiceProcess.ServiceBase` NuGet——.NET 无 in-box SCM 宿主 API;备选 = 手写 `StartServiceCtrlDispatcher` P/Invoke(约 400 行,边界多)。装包前按实证规则验其 net10.0-windows TFM 兼容,不符则回落手写
 - `sc.exe` 安装:`sc create jjyc binPath= "<安装目录>\Qingniao.Service.exe --service" start= auto` + `sc.exe failure jjyc reset= 86400 actions= restart/10000` + `sc.exe description`;卸载 `sc stop` + `sc delete`
+- 审批修订(安全边界):服务安装/防火墙变更/自启配置全部遵循操作系统安全要求(管理员提升、SCM 正规途径、不绕过 UAC 或既有安全机制);仅可在组织授权边界允许的机器上安装服务(安装器与 runbook 注明)
 
 - [ ] **Step 1: 写失败测试**——(a) `ServiceComposition.Build` 控制台/服务两形态产物类型逐项一致(日志落点除外);(b) 服务形态 `HasConsole=false` → TrustBroker 兜底即拒(T6 断言复用);(c) 文件日志落点断言(写一行读回);(d) `--service` 参数解析
 - [ ] **Step 2: 跑确认失败**
@@ -364,7 +378,7 @@ Wave 6:            T17 三机验收+M2 回归+安全审计(依全部)
 - Test: 无单测;验证 = 脚本可构建 + 干净机冒烟(runbook;属 T17 验收)
 
 **Interfaces:**
-- Produces: 安装包 `jjyc-setup-<version>.exe`:①文件:服务+助手(同目录)+查看端 → `Program Files\jjyc\`;②服务:`sc create`(沿 T13 脚本语义,脚本内联);③防火墙:三条**程序级**放行(服务 exe:UDP 13381、TCP 13371;mDNS UDP 5353 同服务 exe)——`netsh advfirewall firewall add rule name="jjyc-<用途>" program="…"`(按名幂等:先 delete 同名再 add);④HKCU Run `jjyc --tray`(每用户首次运行 GUI 时亦由 `StartupLauncher` 兜底);⑤卸载:sc stop/delete、规则按名删除、Run 键删除、目录删除(信任列表/身份**不删**,独立保留提示)
+- Produces: 安装包 `jjyc-setup-<version>.exe`:①文件:服务+助手(同目录)+查看端 → `Program Files\jjyc\`;②服务:`sc create`(沿 T13 脚本语义,脚本内联);③防火墙:三条**程序级最小权限**放行(服务 exe:UDP 13381、TCP 13371;mDNS UDP 5353 同服务 exe;每条规则限定 程序+协议+LocalPort,Profile 与作用范围按最小需要,不放开 remoteip)——`netsh advfirewall firewall add rule name="jjyc-<用途>" program="…"`(按名幂等:先 delete 同名再 add);升级/卸载**保留既有身份与信任关系**(`%ProgramData%\Qingniao`、`%LocalAppData%\Qingniao` 不删,卸载仅提示);④HKCU Run `jjyc --tray`(每用户首次运行 GUI 时亦由 `StartupLauncher` 兜底);⑤卸载:sc stop/delete、规则按名删除、Run 键删除、目录删除(信任列表/身份**不删**,独立保留提示)
 - 升级 = 覆盖安装(先 sc stop + 杀 GUI 进程 → 覆盖 → 重启服务);版本号单源(脚本参数)
 - **依赖裁定(用户可否决)**:Inno Setup 6——无 in-box 安装器创作技术;备选 WiX MSI(更重,声明式)或绿色包+PowerShell 安装脚本(不满足"面向普通用户")
 - A7 台账三例外汇总:System.ServiceProcess.ServiceBase / Hardcodet.NotifyIcon.Wpf / Inno Setup(均小、无运行时遥测、社区主流)
@@ -417,8 +431,8 @@ Wave 6:            T17 三机验收+M2 回归+安全审计(依全部)
 
 - [ ] **Step 1: 逐场景验收**(runbook 矩阵;下表「验收矩阵」;操作者+控制器协作,数字/现象回填)
 - [ ] **Step 2: M2 全量回归**:非 Live 全门(≥930 只增不减)+ Live 套件(Capture×3/Encoder/Decode/Input/E2E)+ M2 双机 runbook 复跑(headless/窗口延迟复测)
-- [ ] **Step 3: 安全审计**(独立审查代理):新攻击面清单 = 托盘管道授权(T6/T7)、mDNS 冒名(T4/T8 钉扎)、TOFU 首连窗口(T8)、known-hosts/devices 文件保护(T2 AclFile)、安装器与规则残留(T14)、服务形态询问悬挂(T6 fail-closed)——CRITICAL/HIGH 清零后收尾
-- [ ] **Step 4: 24h 稳定挂机**(至少一对真机,三机更好):挂机后功能抽查 + 日志无错误累积 + 目录无僵态
+- [ ] **Step 3: 安全审计**(独立审查代理):新攻击面清单 = 托盘管道授权(T6/T7)、mDNS 冒名(T4/T8 钉扎)、TOFU 首连窗口(T8)、known-hosts/devices 文件保护(T2 AclFile)、安装器与规则残留(T14)、服务形态询问悬挂(T6 fail-closed)、组织授权边界符合性(服务安装/防火墙/自启均在 OS 安全要求与组织授权内)——CRITICAL/HIGH 清零后收尾
+- [ ] **Step 4: 24h 稳定挂机**(至少一对真机,三机更好):挂机后功能抽查 + 日志无错误累积 + 目录无僵态 + CPU/内存/句柄/进程残留指标对比(M14 口径)
 - [ ] **Step 5: milestones 回填**(状态/证据/偏差决定/硬约束再审计逐条/遗留债务),M3A 验收结论
 
 ---
@@ -428,7 +442,7 @@ Wave 6:            T17 三机验收+M2 回归+安全审计(依全部)
 | # | 场景 | 步骤概要 | 通过标准 | 依据任务 |
 |---|------|----------|----------|----------|
 | M1 | 自动发现与设备列表 | 三机装好后开 GUI | 各机列表互见三台设备,在线点准确;B 关服务后 90s 内转离线 | T3/T4/T11 |
-| M2 | 一键连接双向远控 | A→B、B→A、A→C、C→A 各一轮 | 全部免输入地址/指纹连通;鼠标键盘跟手;路径徽章如实(直连/mesh) | T9/T11 |
+| M2 | 一键连接双向远控 | **六方向各一轮**:A→B、B→A、A→C、C→A、B→C、C→B | 全部免输入地址/指纹连通;鼠标键盘跟手;路径徽章如实(直连/mesh) | T9/T11 |
 | M3 | 首次授权与持久信任 | 清空信任后首连 | 对端 GUI 弹询问(指纹+名+倒计时);批准即通,重启后再连免询问 | T6/T8 |
 | M4 | 撤销与拉黑 | A 在 B 上撤销 A 的信任 | A 再连被拒(握手层);解除拉黑后可再连;B 列表同步 | T7/T12 |
 | M5 | 免指纹安全边界 | 冒名场景:同名单播伪造通告(测试工具) | 指纹声称/实测不符 → 拒绝;名字换绑 → 拒绝并提示重新信任 | T4/T8 |
@@ -440,7 +454,7 @@ Wave 6:            T17 三机验收+M2 回归+安全审计(依全部)
 | M11 | 异常断线恢复 | 会话中拔网线/杀服务进程 | 查看端自动重连成功(≤3 次);服务被杀 SCM 拉回;助手无孤儿 | T1/T15/T13 |
 | M12 | 服务/托盘/安装包 | 干净机(C)整包安装 | 一键安装后服务运行、托盘在、自启在、防火墙三条程序规则在;卸载全清、信任/身份保留 | T13/T14 |
 | M13 | 无人值守 | B 预授权后无人操作,A 发起并操作 | 无需对端任何确认完成远控;锁屏画面不可见如实提示(属暂停 M3,不判失败) | T6/T8/预授权 |
-| M14 | 24h 稳定 | A↔B 挂机 24h(空闲+周期抽查) | 无错误累积、无内存失控迹象、抽查连接正常、目录无僵态 | T17 |
+| M14 | 24h 稳定 | A↔B 挂机 24h(空闲+周期抽查;挂机前后采集各进程 CPU/内存/句柄基线与逐时点对比) | 无错误累积、CPU/内存/句柄增长有界(基线对比)、抽查连接正常、目录无僵态、无进程残留(助手/孤儿清点) | T17 |
 | M15 | 端到端加密不变 | Noise 层既有向量/行为测试 + M2 抓包口径 | 全部加密测试不降级;直连与 overlay 会话同过 Noise 契约 | T8/T17 |
 | M16 | M2 全量回归 | 非 Live 全门 + Live 套件 + 双机 runbook | ≥930 只增不减全绿零警告;Live 全 PASS;延迟数据同量级 | T1/T17 |
 
