@@ -203,7 +203,6 @@ public sealed class DecodeLiveTests : IDisposable
     {
         await using var encoder = new MediaFoundationH264Encoder(_log);
         await encoder.ConfigureAsync(new EncodeConfig(Width, Height), CancellationToken.None);
-        Assert.True(encoder.IsHardwareEncoder, "Live:应绑定硬件编码候选");
         var encoded = new List<EncodedFrame>(FrameCount);
         for (var index = 0; index < FrameCount; index++)
         {
@@ -214,6 +213,18 @@ public sealed class DecodeLiveTests : IDisposable
                 encoded.Add(output);
             }
         }
+
+        // 注意:IsHardwareEncoder/ActiveCandidate 为惰性绑定——首帧编码(才知道纹理所在设备)成功后才可断言
+        // (MediaFoundationH264Encoder 选路文档;Configure 后立即断言恒为 false,系 T9 初版测试缺陷,2026-12-21 验收实测纠正)。
+        if (!encoder.IsHardwareEncoder)
+        {
+            foreach (var failure in encoder.CandidateFailures)
+            {
+                _output.WriteLine($"[diag] 被否决:{failure.Candidate.Name}(hw={failure.Candidate.IsHardware}) —— {failure.Error}");
+            }
+        }
+        Assert.True(encoded.Count > 0, "Live:合成帧应产出至少一帧输出");
+        Assert.True(encoder.IsHardwareEncoder, "Live:应绑定硬件编码候选(绑定惰性发生于首帧)");
 
         _output.WriteLine($"编码器:{encoder.ActiveCandidate?.Name};{encoded.Count} 帧,关键帧 {encoded.Count(frame => frame.KeyFrame)} 个,首帧 {encoded[0].Data.Length} B");
         return encoded;
