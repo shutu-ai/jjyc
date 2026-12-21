@@ -2,6 +2,7 @@ using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using Qingniao.Core.Crypto;
 using Qingniao.Core.Identity;
 using Qingniao.Core.Security;
 using Qingniao.Service.Session;
@@ -70,6 +71,40 @@ public class InfrastructureExtractionTests
         Assert.Equal(TrustState.Trusted, trustList.Classify(identity.Fingerprint.ToUpperInvariant()));
         Assert.Contains(identity.Fingerprint, File.ReadAllText(path), StringComparison.Ordinal);
         Directory.Delete(dir, recursive: true);
+    }
+
+    // 3b. Noise 路径指纹归一(2026-12 审查修复钉住):握手验签后对对端公钥算出的指纹,与
+    //     NodeFingerprint.Compute(同一公钥输入)逐字一致——曾是同式拷贝 NoiseFingerprint.Of,
+    //     已删除改走 NodeFingerprint,此钉住使等价性永不静默漂移。
+    [Fact]
+    public async Task NoiseHandshake_PeerFingerprint_MatchesNodeFingerprintCompute()
+    {
+        var (initiatorTransport, responderTransport) = NoiseTestSupport.CreatePipePair();
+        var initiatorIdentity = NoiseTestSupport.NewIdentity();
+        var responderIdentity = NoiseTestSupport.NewIdentity();
+        try
+        {
+            var initiatorTask = NoiseHandshake.InitiatorAsync(
+                initiatorTransport, initiatorIdentity, responderIdentity.Fingerprint, CancellationToken.None);
+            var responderTask = NoiseHandshake.ResponderAsync(
+                responderTransport, responderIdentity, [NoiseTestSupport.NewIdentity().Fingerprint], CancellationToken.None);
+
+            // 响应方拒绝未受信发起方:被拒指纹取自握手验签后的公钥派生路径(真实调用点)
+            var rejected = await NoiseTestSupport.Within(
+                Assert.ThrowsAsync<IdentityRejectedException>(() => responderTask));
+
+            Assert.Equal(
+                NodeFingerprint.Compute(initiatorIdentity.Ed25519PublicKey),
+                rejected.Fingerprint);
+
+            var initiatorSession = await NoiseTestSupport.Within(initiatorTask);
+            await initiatorSession.DisposeAsync();
+        }
+        finally
+        {
+            initiatorTransport.Dispose();
+            responderTransport.Dispose();
+        }
     }
 
     // -------------------------------------------------------------- getter 副本

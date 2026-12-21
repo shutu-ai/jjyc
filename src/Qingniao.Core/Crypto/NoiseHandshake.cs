@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using NSec.Cryptography;
 using Qingniao.Core.Identity;
+using Qingniao.Core.Security;
 
 namespace Qingniao.Core.Crypto;
 
@@ -31,13 +32,14 @@ public sealed class IdentityRejectedException : Exception
 /// <summary>握手 split 得到的两方向传输主密钥(各 32 字节):c1 = 发起方→响应方,c2 = 响应方→发起方(规范 §5.2)。</summary>
 internal readonly record struct NoiseTransportKeys(byte[] InitiatorToResponder, byte[] ResponderToInitiator);
 
-/// <summary>节点指纹(与 <see cref="NodeIdentity.Fingerprint"/> 同式):SHA-256(Ed25519 公钥) 前 16 个小写 hex 字符。</summary>
+/// <summary>
+/// Noise 侧指纹辅助:指纹公式(M3A-T2 归一后)唯一下放于 <see cref="NodeFingerprint"/>——
+/// 握手验签后对对端公钥直接调用 <see cref="NodeFingerprint.Compute"/>,本类不再持有公式拷贝
+/// (2026-12 审查裁定:删除同式拷贝 <c>Of</c>,防指纹公式漂移);这里只保留归一化。
+/// </summary>
 internal static class NoiseFingerprint
 {
     internal const int HexLength = 16;
-
-    internal static string Of(ReadOnlySpan<byte> ed25519PublicKey) =>
-        Convert.ToHexString(SHA256.HashData(ed25519PublicKey))[..HexLength].ToLowerInvariant();
 
     /// <summary>校验并归一化为小写:必须是 16 个十六进制字符。</summary>
     internal static string Normalize(string fingerprint, string parameterName)
@@ -341,7 +343,7 @@ internal sealed class Ed25519IdentityBinding : INoiseIdentityBinding
                 $"身份绑定 payload 长度应为 {PublicKeyLength + SignatureLength} 字节({PublicKeyLength} 公钥 + {SignatureLength} 签名),实际 {payload.Length}。");
 
         var publicKey = payload[..PublicKeyLength];
-        var fingerprint = NoiseFingerprint.Of(publicKey);
+        var fingerprint = NodeFingerprint.Compute(publicKey);
         if (!Verify(publicKey, SignedObject(transcriptHashBefore), payload[PublicKeyLength..]))
             throw new NoiseProtocolException(
                 $"对端出示指纹 {fingerprint} 的身份签名验证失败(公钥与签名不匹配,或签名对象非本会话 transcript)。");
