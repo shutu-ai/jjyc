@@ -374,6 +374,67 @@ public class QuicCarrierTests
         await server.DisposeAsync();
     }
 
+    /// <summary>
+    /// (M3A-T1)握手超时:慢对端连上 QUIC、开出控制流、只写半条记录就停住——响应方握手的读取永远凑不齐。
+    /// 服务端须在超时后关闭<b>该条连接</b>(慢对端的挂起读以 QuicException 失败),监听不被拖住:随后的诚实客户端
+    /// 经<b>同一次</b> AcceptAsync 被照常接受。默认超时 10 秒不在测试窗口内,这里以构造参数取 1 秒。
+    /// </summary>
+    [Fact]
+    public async Task HandshakeTimeout_ClosesStalledConnection_ListenerContinuesAccepting()
+    {
+        var clientIdentity = NoiseTestSupport.NewIdentity();
+        var serverIdentity = NoiseTestSupport.NewIdentity();
+        await using var server = new QuicSessionServer(
+            new IPEndPoint(IPAddress.Loopback, 0), serverIdentity, [clientIdentity.Fingerprint],
+            handshakeTimeout: TimeSpan.FromSeconds(1));
+        var endPoint = await NoiseTestSupport.Within(server.WaitForListenAsync());
+
+        var serverAccept = NoiseTestSupport.Within(server.AcceptAsync(CancellationToken.None));
+        var (stalledConnection, stalledStream) = await ConnectStalledPeerAsync(endPoint);
+        var stalledRead = stalledStream.ReadAsync(new byte[64]).AsTask(); // 挂起读:服务端关连接时以此失败
+
+        // 握手超时(1 秒):该连接被服务端关闭,慢对端立即感知
+        await NoiseTestSupport.Within(Assert.ThrowsAsync<QuicException>(() => stalledRead));
+
+        // 监听继续:诚实客户端照常握手、照常被接受(不因慢对端而少了一条会话)
+        var client = await NoiseTestSupport.Within(QuicSessionClient.ConnectAsync(
+            endPoint, clientIdentity, serverIdentity.Fingerprint, CancellationToken.None));
+        var session = await serverAccept;
+        Assert.Equal(clientIdentity.Fingerprint, session.Crypto.RemoteFingerprint);
+
+        await stalledStream.DisposeAsync();
+        await stalledConnection.DisposeAsync();
+        await client.DisposeAsync();
+        await session.DisposeAsync();
+        await server.DisposeAsync();
+    }
+
+    /// <summary>
+    /// 慢对端夹具:真实 QUIC 连接 + 一条双向流,写出 2 字节(4 字节记录长度前缀的一半)后停住——
+    /// 服务端 AcceptInboundStream 拿到流,响应方握手的读凑不齐长度前缀,只能等握手超时。
+    /// 连接与流由调用方持有并释放(夹具纪律,见 AbortedMidFrame 的注释)。
+    /// </summary>
+    private static async Task<(QuicConnection Connection, QuicStream Stream)> ConnectStalledPeerAsync(IPEndPoint endPoint)
+    {
+        var connection = await QuicConnection.ConnectAsync(new QuicClientConnectionOptions
+        {
+            RemoteEndPoint = endPoint,
+            DefaultStreamErrorCode = 0x0A,
+            DefaultCloseErrorCode = 0x0B,
+            MaxInboundBidirectionalStreams = 64,
+            MaxInboundUnidirectionalStreams = 16,
+            ClientAuthenticationOptions = new SslClientAuthenticationOptions
+            {
+                ApplicationProtocols = [new SslApplicationProtocol(QuicSessionTransport.AlpnProtocol)],
+                RemoteCertificateValidationCallback = (_, _, _, _) => true, // 节点鉴别在 Noise 层,传输证书不鉴别
+                TargetHost = "qingniao-stalled-handshake-test",
+            },
+        });
+        var stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, CancellationToken.None);
+        await stream.WriteAsync(new byte[] { 0x02, 0x00 }, CancellationToken.None); // 半条记录:握手的读取永远凑不齐
+        return (connection, stream);
+    }
+
     /// <summary>裸 QUIC 客户端(不经 QuicSessionClient):真握手后按载体记录格式发送指定版本的 SessionHello。</summary>
     private static async Task RogueHelloAsync(
         IPEndPoint endPoint, NodeIdentity rogueIdentity, string serverFingerprint, int protocolVersion)

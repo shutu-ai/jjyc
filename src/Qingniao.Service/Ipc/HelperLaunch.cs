@@ -45,7 +45,10 @@ internal interface IHelperProcessApi
 /// dev 控制台进程里必然失败,于是降级为当前进程身份直接 <c>CreateProcess</c>(同用户,dev 形态),并记 <c>Warn</c> 注明降级。
 /// 任一步失败都降级;两步都失败抛 <see cref="HelperLaunchException"/>。两条路径都经 <see cref="IHelperProcessApi"/> 缝,
 /// 测试以替身各自走通。</para>
-/// <para><b>进程参数</b>:命令行固定为 <c>"&lt;helperExePath&gt;" --pipe &lt;pipeName&gt;</c>(T8:助手进程参数 --pipe)。
+/// <para><b>进程参数</b>:命令行为 <c>"&lt;helperExePath&gt;" --pipe &lt;pipeName&gt; [--log &lt;logPath&gt;]</c>
+/// (T8:助手进程参数 --pipe;--log 为 M3A-T1 的可选日志落点,助手自行把 stdout/stderr 重定向到该文件——
+/// 2026-12 实测:STARTF_USESTDHANDLES 与 lpDesktop=winsta0\default 并用会使新进程以 0xC0000142 初始化失败,
+/// OS 级重定向与交互桌面二者不可兼得,故重定向交由助手进程自己完成,服务只经参数给定落点)。
 /// 新进程不继承任何句柄(服务端的管道句柄、密钥文件句柄都不外泄),无窗口。</para>
 /// <para><b>安全边界</b>:助手只拿到管道名;私钥永远只在本服务进程内,助手不接触任何私钥。</para>
 /// <para><b>回收</b>:<see cref="StopAsync(Process, CancellationToken)"/> 结束整棵进程树(助手若再派生子进程一并回收),
@@ -57,12 +60,31 @@ public static class HelperLaunch
     /// <summary>助手进程接收管道名的命令行开关(T8:启动即以 <c>--pipe &lt;name&gt;</c> 连管道并发 HelperReady)。</summary>
     public const string PipeArgumentName = "--pipe";
 
+    /// <summary>助手 stdout/stderr 日志落点的命令行开关(M3A-T1:助手进程自行把 stdout/stderr 重定向到该文件,追加写)。</summary>
+    public const string LogArgumentName = "--log";
+
     /// <summary>等待助手进程退出的默认时限。</summary>
     public static readonly TimeSpan DefaultStopTimeout = TimeSpan.FromSeconds(5);
 
     /// <summary>拉起助手进程:先 WTS 用户令牌(服务形态),失败降级当前进程身份(dev 形态)。返回的进程由调用方负责回收与释放。</summary>
     public static Task<Process> LaunchAsync(string helperExePath, string pipeName, CancellationToken cancellationToken) =>
-        Task.FromResult(Launch(helperExePath, pipeName, new WindowsHelperProcessApi(), Log.ForComponent("service.helper-launch"), cancellationToken));
+        LaunchAsync(helperExePath, pipeName, cancellationToken, jobObject: null, helperLogPath: null);
+
+    /// <summary>
+    /// 拉起助手进程(可选 Job object 与日志落点):<paramref name="jobObject"/> 非空时把助手进程挂入 KILL_ON_JOB_CLOSE 的
+    /// Job object(服务死亡时 OS 兜底回收孤儿助手);<paramref name="helperLogPath"/> 非空时经命令行开关 <see cref="LogArgumentName"/>
+    /// 把落点交给助手,由助手进程自行把 stdout/stderr 追加重定向到该文件(路径由调用方按需带日期轮替)。
+    /// 两者的失败都只降级并记 Warn,不阻断拉起。返回的进程由调用方负责回收与释放。
+    /// </summary>
+    public static Task<Process> LaunchAsync(
+        string helperExePath,
+        string pipeName,
+        CancellationToken cancellationToken,
+        IJobObjectSupport? jobObject = null,
+        string? helperLogPath = null) =>
+        Task.FromResult(Launch(
+            helperExePath, pipeName, new WindowsHelperProcessApi(), Log.ForComponent("service.helper-launch"),
+            cancellationToken, jobObject, helperLogPath));
 
     /// <summary>拉起助手进程(带 API 缝与日志缝的入口,测试两条路径用)。原生创建本身是同步调用,无异步阶段。</summary>
     internal static Process Launch(
@@ -70,17 +92,21 @@ public static class HelperLaunch
         string pipeName,
         IHelperProcessApi api,
         ILog log,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IJobObjectSupport? jobObject = null,
+        string? helperLogPath = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(helperExePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(pipeName);
         ArgumentNullException.ThrowIfNull(api);
         ArgumentNullException.ThrowIfNull(log);
+        if (helperLogPath is not null)
+            ArgumentException.ThrowIfNullOrWhiteSpace(helperLogPath);
         cancellationToken.ThrowIfCancellationRequested();
         if (!File.Exists(helperExePath))
             throw new FileNotFoundException($"助手程序不存在:{helperExePath}", helperExePath);
 
-        var commandLine = BuildCommandLine(helperExePath, pipeName);
+        var commandLine = BuildCommandLine(helperExePath, pipeName, helperLogPath);
 
         // 1) 服务形态:活动会话用户令牌 + CreateProcessAsUser
         if (api.TryGetActiveSessionToken(out var userToken, out var wtsError))
@@ -91,7 +117,7 @@ public static class HelperLaunch
                 if (asUserError == 0)
                 {
                     log.Info($"[helper-launch] 助手已经活动会话用户令牌拉起(服务形态,pid={processId}):{commandLine}");
-                    return Attach(process!, processId); // 成功才交出句柄(缝的约定)
+                    return FinishLaunch(jobObject, process!, processId, log); // 成功才交出句柄(缝的约定)
                 }
 
                 log.Warn($"[helper-launch] CreateProcessAsUser 失败(Win32={asUserError}),降级为当前进程身份直接拉起(dev 形态)。");
@@ -110,12 +136,62 @@ public static class HelperLaunch
             throw new HelperLaunchException($"助手进程拉起失败(Win32={fallbackError}):{commandLine}", fallbackError);
 
         log.Info($"[helper-launch] 助手已按当前进程身份拉起(pid={fallbackProcessId}):{commandLine}");
-        return Attach(fallbackProcess!, fallbackProcessId);
+        return FinishLaunch(jobObject, fallbackProcess!, fallbackProcessId, log);
+    }
+
+    /// <summary>创建成功后的收尾:挂入 Job object(可选)→ 由句柄包装为 <see cref="Process"/> → Job 所有权随助手退出释放。</summary>
+    private static Process FinishLaunch(IJobObjectSupport? jobObject, SafeProcessHandle processHandle, int processId, ILog log)
+    {
+        IDisposable? job = null;
+        if (jobObject is not null)
+        {
+            job = jobObject.TryAssignProcessToKillOnCloseJob(processHandle);
+            if (job is null)
+                log.Warn($"[helper-launch] 助手进程未能挂入 Job object,服务死亡时的 OS 兜底回收不可用(pid={processId})。");
+        }
+
+        var process = Attach(processHandle, processId);
+        if (job is not null)
+            ReleaseJobWhenHelperExits(process, job, log);
+        return process;
+    }
+
+    /// <summary>
+    /// 助手进程退出即释放其 Job 所有权(KILL_ON_JOB_CLOSE 只在最后一个句柄关闭时触发:助手活着时句柄必须握着,
+    /// 助手退出后无需再握)。尽力而为:挂钩失败(进程已退出、系统拒绝)只记 Warn——句柄留到服务退出,由 OS 兜底关闭,
+    /// 语义仍然正确(彼时 Job 为空或助手为孤儿,都被终结)。
+    /// </summary>
+    private static void ReleaseJobWhenHelperExits(Process helper, IDisposable job, ILog log)
+    {
+        try
+        {
+            if (helper.HasExited)
+            {
+                job.Dispose(); // 已退出:Job 里已无进程,所有权即刻可收
+                return;
+            }
+
+            helper.EnableRaisingEvents = true;
+            helper.Exited += (_, _) => job.Dispose();
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            log.Warn($"[helper-launch] Job 所有权未能在助手退出时释放(留至服务退出由 OS 兜底):{exception.Message}。");
+        }
     }
 
     /// <summary>构造助手命令行:<c>"&lt;exe&gt;" --pipe &lt;pipeName&gt;</c>(路径加引号,允许含空格)。</summary>
     internal static string BuildCommandLine(string helperExePath, string pipeName) =>
-        $"\"{helperExePath}\" {PipeArgumentName} {pipeName}";
+        BuildCommandLine(helperExePath, pipeName, helperLogPath: null);
+
+    /// <summary>
+    /// 构造助手命令行:<c>"&lt;exe&gt;" --pipe &lt;pipeName&gt; --log "&lt;logPath&gt;"</c>(exe 与日志路径加引号,允许含空格;
+    /// <paramref name="helperLogPath"/> 为 null = 不带日志开关,保持 T8 既有形态)。
+    /// </summary>
+    internal static string BuildCommandLine(string helperExePath, string pipeName, string? helperLogPath) =>
+        helperLogPath is null
+            ? $"\"{helperExePath}\" {PipeArgumentName} {pipeName}"
+            : $"\"{helperExePath}\" {PipeArgumentName} {pipeName} {LogArgumentName} \"{helperLogPath}\"";
 
     /// <summary>会话结束:结束整棵助手进程树并等待其退出(默认时限 <see cref="DefaultStopTimeout"/>)。进程对象不在此释放,归调用方。</summary>
     public static Task StopAsync(Process helper, CancellationToken cancellationToken) =>

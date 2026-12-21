@@ -102,6 +102,11 @@ catch (TrustListException ex)
 }
 
 var helperExePath = launch.HelperExePath ?? Path.Combine(AppContext.BaseDirectory, "Qingniao.SessionHelper.exe");
+// M3A-T1:助手 stdout/stderr 落盘 %ProgramData%\Qingniao\logs\helper-<date>.log(每次拉起求值一次,按拉起日轮替,
+// 追加写;打开失败自动降级为不重定向,不阻断会话);助手进程挂入 KILL_ON_JOB_CLOSE 的 Job object——
+// 服务进程死亡时 OS 关闭其全部句柄,孤儿助手被 OS 兜底回收,不依赖服务自身的清理逻辑。
+var helperLogDirectory = Path.Combine(
+    Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Qingniao", "logs");
 var log = Log.ForComponent("service");
 
 await using var host = new YggdrasilHost(config, identity: identity);
@@ -139,7 +144,14 @@ await using var coordinator = new SessionCoordinator(
     new QuicSessionAcceptor(sessionServer),
     trustList,
     trustPrompt.AskAsync,
-    HelperEndpoints.Launching(new HelperEndpointOptions { HelperExePath = helperExePath }, log),
+    HelperEndpoints.Launching(
+        new HelperEndpointOptions
+        {
+            HelperExePath = helperExePath,
+            JobObjectSupport = new WindowsJobObjectSupport(),
+            HelperLogPathProvider = () => Path.Combine(helperLogDirectory, $"helper-{DateTimeOffset.Now:yyyy-MM-dd}.log"),
+        },
+        log),
     log);
 
 // M2-T10:会话状态跃迁写进控制台日志——服务进程之外(端到端测试 / 操作者)观察协调器状态的唯一通道:

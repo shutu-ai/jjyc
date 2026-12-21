@@ -171,7 +171,9 @@ public class SessionCoordinatorTests
     [Fact]
     public async Task UnknownFingerprint_Refused_GetsSessionEndedDenied_Idle_NotPersisted_CanReconnect()
     {
-        await using var harness = CoordinatorHarness.Start();
+        // M3A-T1:退避显式关闭(默认 5 秒开启,由 DeniedFingerprint_ReconnectInsideBackoffWindow_… 单独钉死)——
+        // 本测试钉的是「拒绝 ≠ 拉黑:不落盘、可立即重连再次询问」的既有语义
+        await using var harness = CoordinatorHarness.Start(options: new SessionCoordinatorOptions { DeniedReconnectBackoff = TimeSpan.Zero });
         var viewer = harness.Connect(FingerprintA);
         await harness.Prompt.NextRequestAsync().WaitAsync(Short);
 
@@ -239,6 +241,56 @@ public class SessionCoordinatorTests
         Assert.Empty(harness.Prompt.Requests); // 被拒设备不询问
         Assert.Equal(0, harness.HelperLauncher.LaunchCount);
         Assert.Equal(1, viewer.DisposeCount);
+    }
+
+    /// <summary>
+    /// (M3A-T1)Denied 退避:本机用户明确拒绝(N)后,同指纹在 <see cref="SessionCoordinatorOptions.DeniedReconnectBackoff"/>
+    /// 期内立即重连被<b>静默丢弃</b>——不发 TrustPrompt、不认领会话(状态保持 Idle)、不发任何控制消息;
+    /// 期外恢复既有流程(再次询问)。
+    /// </summary>
+    [Fact]
+    public async Task DeniedFingerprint_ReconnectInsideBackoffWindow_IsSilentlyDropped_ThenRecovers()
+    {
+        await using var harness = CoordinatorHarness.Start(options: new SessionCoordinatorOptions
+        {
+            RefusalGracePeriod = TimeSpan.FromMilliseconds(150),
+            DeniedReconnectBackoff = TimeSpan.FromSeconds(1),
+        });
+        var viewer = harness.Connect(FingerprintA);
+        await harness.Prompt.NextRequestAsync().WaitAsync(Short);
+        gate(harness).SetResult(false); // 本机用户答 N
+
+        await harness.NextStateAsync(SessionState.Idle);
+        var ended = await harness.WaitControlAsync(viewer, SessionControlMessages.SessionEndedType);
+        Assert.Equal(SessionEndReasons.Denied, SessionControlMessages.ReadEndReason(ended));
+        await harness.DrainTransitionsAsync();
+
+        // 退避期内立即重连:静默丢弃
+        var retried = harness.Connect(FingerprintA);
+        await Task.Delay(300); // 负空间:给「误入询问 / 误认领」以暴露机会
+        Assert.Equal(SessionState.Idle, harness.State); // 无会话:单会话闸未被占用
+        Assert.Single(harness.Prompt.Requests);         // 无 TrustPrompt:只有第一次询问
+        Assert.Empty(retried.SentControls);             // 静默:不给重连方发任何控制消息
+        Assert.Equal(0, harness.HelperLauncher.LaunchCount);
+
+        // 期外恢复:再次照常询问
+        await Task.Delay(1200); // 越过 1 秒退避窗
+        var again = harness.Connect(FingerprintA);
+        await harness.NextStateAsync(SessionState.Authenticating);
+        var secondPrompt = await harness.Prompt.NextRequestAsync().WaitAsync(Short);
+        Assert.Equal(FingerprintA, secondPrompt.Fingerprint);
+        Assert.Contains(harness.Log.Warnings, line => line.Contains("静默丢弃", StringComparison.Ordinal));
+        gate(harness).SetResult(false);
+        await harness.NextStateAsync(SessionState.Idle);
+        _ = retried;
+    }
+
+    /// <summary>(M3A-T1)选项校验:DeniedReconnectBackoff 不能为负(0 = 关闭退避,合法)。</summary>
+    [Fact]
+    public void NegativeDeniedReconnectBackoff_IsRejected()
+    {
+        var options = new SessionCoordinatorOptions { DeniedReconnectBackoff = TimeSpan.FromMilliseconds(-1) };
+        Assert.Throws<ArgumentException>(options.Validate);
     }
 
     // ---------------------------------------------------------------- 单会话:SessionBusy

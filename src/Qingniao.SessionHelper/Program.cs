@@ -16,16 +16,22 @@ catch
     // 被服务拉起时没有控制台(CREATE_NO_WINDOW):编码设置失败属预期,忽略后继续。
 }
 
-string pipeName;
+HelperLaunchArguments arguments;
 try
 {
-    pipeName = HelperCommandLine.Parse(args);
+    arguments = HelperCommandLine.ParseArguments(args);
 }
 catch (CommandLineException exception)
 {
     Console.Error.WriteLine(exception.Message);
     return CommandLineException.ProcessExitCode;
 }
+
+// M3A-T1:服务经 --log 给定 stdout/stderr 落点时,尽早重定向(此后的一切日志——含运行期异常的打印——都落盘)。
+// 打不开落点:保持原样继续(尽力而为,不因日志设施阻断会话)。落点路径由服务按拉起日构造(helper-<date>.log 轮替)。
+if (arguments.LogPath is { } logPath)
+    _ = HelperLogRedirect.TryApply(logPath);
+var pipeName = arguments.PipeName;
 
 var log = Log.ForComponent(HelperSessionWorker.ComponentName);
 Program.DeclarePerMonitorV2Awareness(log); // 先于任何 DXGI / SendInput 调用
@@ -59,7 +65,7 @@ catch (Exception exception) when (exception is not OutOfMemoryException)
 
 // 组合根触碰 Windows 专用的命名管道 / DXGI / SendInput / DPI API:顶层语句生成的 Program 类在此以 partial 声明补上类级平台标注
 // (与 T4 / T5 / T7 的类级标注先例一致;不做程序集级标注——那会把本程序集里的平台中立类型也一并标成 Windows 专用)。
-/// <summary>会话助手进程的组合根(M2-T8):解析 <c>--pipe</c>、声明 DPI 感知、以真实实现运行一次会话。</summary>
+/// <summary>会话助手进程的组合根(M2-T8):解析 <c>--pipe</c>(与 M3A-T1 的可选 <c>--log</c>)、声明 DPI 感知、以真实实现运行一次会话。</summary>
 [SupportedOSPlatform("windows")]
 internal partial class Program
 {
@@ -104,35 +110,52 @@ namespace Qingniao.SessionHelper
     }
 
     /// <summary>
-    /// 会话助手进程的命令行解析(M2-T8)。只有 <c>--pipe &lt;name&gt;</c>(服务在拉起助手时给出,T7 的命令行固定为
-    /// <c>"&lt;exe&gt;" --pipe &lt;pipeName&gt;</c>);也接受 <c>--pipe=&lt;name&gt;</c>。参数错误在任何初始化之前以
-    /// <see cref="CommandLineException"/> 报出。
+    /// 会话助手进程的命令行解析(M2-T8;<c>--log</c> 为 M3A-T1 扩展)。<c>--pipe &lt;name&gt;</c>(服务在拉起助手时给出,T7 的
+    /// 命令行固定带此参数)与可选的 <c>--log &lt;path&gt;</c>(M3A-T1:stdout/stderr 日志落点,助手自行重定向);
+    /// 两者也接受 <c>--&lt;开关&gt;=&lt;值&gt;</c> 形态。参数错误在任何初始化之前以 <see cref="CommandLineException"/> 报出。
     /// </summary>
     public static class HelperCommandLine
     {
         /// <summary>管道名开关(与 T7 <c>HelperLaunch.PipeArgumentName</c> 同值:助手不链接服务程序集,各写一份字面量)。</summary>
         public const string PipeArgumentName = "--pipe";
 
-        private const string Supported = "用法: Qingniao.SessionHelper --pipe <name>(name 为服务建立的管道名 qingniao-helper-<sessionId>)";
+        /// <summary>日志落点开关(与 M3A-T1 <c>HelperLaunch.LogArgumentName</c> 同值,同上各写一份字面量)。</summary>
+        public const string LogArgumentName = "--log";
 
-        /// <summary>解析出管道名。</summary>
-        /// <exception cref="CommandLineException">缺少 <c>--pipe</c>、管道名为空、重复给出,或有无法识别的参数。</exception>
-        public static string Parse(string[] args)
+        private const string Supported =
+            "用法: Qingniao.SessionHelper --pipe <name> [--log <path>](name 为服务建立的管道名 qingniao-helper-<sessionId>;path 为 stdout/stderr 日志落点)";
+
+        /// <summary>解析出管道名(--log 由调用方按需另取)。</summary>
+        /// <exception cref="CommandLineException">缺少 <c>--pipe</c>、值为空、重复给出,或有无法识别的参数。</exception>
+        public static string Parse(string[] args) => ParseArguments(args).PipeName;
+
+        /// <summary>解析出全部参数:管道名与可选的日志落点。</summary>
+        /// <exception cref="CommandLineException">缺少 <c>--pipe</c>、任一值为空、重复给出,或有无法识别的参数。</exception>
+        public static HelperLaunchArguments ParseArguments(string[] args)
         {
             ArgumentNullException.ThrowIfNull(args);
             string? pipeName = null;
+            string? logPath = null;
             for (var index = 0; index < args.Length; index++)
             {
                 var argument = args[index];
-                if (argument == PipeArgumentName)
+                if (argument == PipeArgumentName || argument == LogArgumentName)
                 {
                     if (index + 1 >= args.Length)
-                        throw new CommandLineException($"错误: {PipeArgumentName} 需要一个管道名参数。{Supported}");
-                    pipeName = TakeName(args[++index], pipeName);
+                        throw new CommandLineException($"错误: {argument} 需要一个值参数。{Supported}");
+                    var name = TakeValue(argument, args[++index], argument == PipeArgumentName ? pipeName : logPath);
+                    if (argument == PipeArgumentName)
+                        pipeName = name;
+                    else
+                        logPath = name;
                 }
                 else if (argument.StartsWith(PipeArgumentName + "=", StringComparison.Ordinal))
                 {
-                    pipeName = TakeName(argument[(PipeArgumentName.Length + 1)..], pipeName);
+                    pipeName = TakeValue(PipeArgumentName, argument[(PipeArgumentName.Length + 1)..], pipeName);
+                }
+                else if (argument.StartsWith(LogArgumentName + "=", StringComparison.Ordinal))
+                {
+                    logPath = TakeValue(LogArgumentName, argument[(LogArgumentName.Length + 1)..], logPath);
                 }
                 else
                 {
@@ -140,17 +163,22 @@ namespace Qingniao.SessionHelper
                 }
             }
 
-            return pipeName ?? throw new CommandLineException($"错误: 缺少 {PipeArgumentName} <name>。{Supported}");
+            return new HelperLaunchArguments(
+                pipeName ?? throw new CommandLineException($"错误: 缺少 {PipeArgumentName} <name>。{Supported}"),
+                logPath);
         }
 
-        private static string TakeName(string value, string? existing)
+        private static string TakeValue(string argumentName, string value, string? existing)
         {
             if (existing is not null)
-                throw new CommandLineException($"错误: {PipeArgumentName} 只能给出一次。{Supported}");
+                throw new CommandLineException($"错误: {argumentName} 只能给出一次。{Supported}");
             var name = value.Trim();
             if (name.Length == 0)
-                throw new CommandLineException($"错误: {PipeArgumentName} 的管道名不能为空。{Supported}");
+                throw new CommandLineException($"错误: {argumentName} 的值不能为空。{Supported}");
             return name;
         }
     }
+
+    /// <summary>助手进程的启动参数(M3A-T1):管道名与可选的 stdout/stderr 日志落点(null = 服务未要求落盘)。</summary>
+    public sealed record HelperLaunchArguments(string PipeName, string? LogPath);
 }

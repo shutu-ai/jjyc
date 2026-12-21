@@ -19,6 +19,19 @@ public sealed record HelperEndpointOptions
 
     /// <summary>服务发出 SessionEnded 后等助手自行关闭管道的宽限;到期即强制关闭并回收进程。</summary>
     public TimeSpan GracefulCloseTimeout { get; init; } = TimeSpan.FromSeconds(3);
+
+    /// <summary>
+    /// Job object 缝(M3A-T1):设置时每次拉起把助手进程挂入 KILL_ON_JOB_CLOSE 的 Job object
+    /// (服务进程死亡时 OS 兜底终止孤儿助手);null = 不挂。
+    /// </summary>
+    public IJobObjectSupport? JobObjectSupport { get; init; }
+
+    /// <summary>
+    /// 助手 stdout/stderr 的日志文件落点(M3A-T1):每次拉起求值一次(便于按日期轮替),经命令行 <c>--log</c> 开关
+    /// 交给助手进程、由助手自行重定向(2026-12 实测:OS 级 stdio 重定向与 WTS 路径必需的交互桌面互斥,
+    /// 见 HelperLaunch 类注释);null = 不落盘。
+    /// </summary>
+    public Func<string>? HelperLogPathProvider { get; init; }
 }
 
 /// <summary>
@@ -33,7 +46,7 @@ public static class HelperEndpoints
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(log);
-        return new LaunchedHelperEndpointFactory(options, new ProcessHelperLauncher(options.HelperExePath), log);
+        return new LaunchedHelperEndpointFactory(options, new ProcessHelperLauncher(options), log);
     }
 }
 
@@ -98,12 +111,18 @@ internal interface IHelperProcess : IAsyncDisposable
     Task StopAsync(CancellationToken cancellationToken);
 }
 
-/// <summary><see cref="IHelperLauncher"/> 的生产实现:经 <see cref="HelperLaunch.LaunchAsync"/> 拉起真实的助手进程。</summary>
+/// <summary><see cref="IHelperLauncher"/> 的生产实现:经 <see cref="HelperLaunch.LaunchAsync"/> 拉起真实的助手进程
+/// (组合根给定的 Job object 与 stdio 落点随每次拉起传递;落点每次求值,便于按日期轮替)。</summary>
 [SupportedOSPlatform("windows")]
-internal sealed class ProcessHelperLauncher(string helperExePath) : IHelperLauncher
+internal sealed class ProcessHelperLauncher(HelperEndpointOptions options) : IHelperLauncher
 {
     public async Task<IHelperProcess> LaunchAsync(string pipeName, CancellationToken cancellationToken) =>
-        new LaunchedProcess(await HelperLaunch.LaunchAsync(helperExePath, pipeName, cancellationToken));
+        new LaunchedProcess(await HelperLaunch.LaunchAsync(
+            options.HelperExePath,
+            pipeName,
+            cancellationToken,
+            jobObject: options.JobObjectSupport,
+            helperLogPath: options.HelperLogPathProvider?.Invoke()));
 
     private sealed class LaunchedProcess(Process process) : IHelperProcess
     {

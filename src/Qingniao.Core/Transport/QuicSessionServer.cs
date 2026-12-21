@@ -32,12 +32,22 @@ public sealed class QuicSessionServer : IAsyncDisposable
     /// <summary>准入谓词(与 <see cref="_acceptedFingerprints"/> 二者其一非空)。</summary>
     private readonly Func<string, bool>? _admissionPredicate;
     private readonly X509Certificate2 _transportCertificate;
+    private readonly TimeSpan _handshakeTimeout;
     private readonly Task<QuicListener> _listenTask;
     private QuicListener? _listener;
     private int _disposed;
 
-    /// <summary>构造:校验信任列表格式并在后台启动监听(构造失败仅为参数错误;监听失败经 AcceptAsync 暴露)。</summary>
-    public QuicSessionServer(IPEndPoint listenEndPoint, NodeIdentity identity, IReadOnlyCollection<string> acceptedFingerprints)
+    /// <summary>单连接握手超时默认(M3A-T1):静默/慢对端不得无限占用接受流程。可用构造参数覆盖。</summary>
+    public static readonly TimeSpan DefaultHandshakeTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>构造:校验信任列表格式并在后台启动监听(构造失败仅为参数错误;监听失败经 AcceptAsync 暴露)。
+    /// <paramref name="handshakeTimeout"/> 为 null 时取 <see cref="DefaultHandshakeTimeout"/>(TimeSpan 不能作可选参数
+    /// 的编译时常量,故以可空形参承载默认;显式给出时必须为正)。</summary>
+    public QuicSessionServer(
+        IPEndPoint listenEndPoint,
+        NodeIdentity identity,
+        IReadOnlyCollection<string> acceptedFingerprints,
+        TimeSpan? handshakeTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(listenEndPoint);
         ArgumentNullException.ThrowIfNull(identity);
@@ -45,6 +55,7 @@ public sealed class QuicSessionServer : IAsyncDisposable
         _identity = identity;
         _acceptedFingerprints = [.. acceptedFingerprints.Select(
             fingerprint => NoiseFingerprint.Normalize(fingerprint, nameof(acceptedFingerprints)))];
+        _handshakeTimeout = NormalizeHandshakeTimeout(handshakeTimeout);
         _transportCertificate = QuicSessionTransport.CreateTransportCertificate();
         _listenTask = ListenAsync(listenEndPoint);
     }
@@ -53,9 +64,13 @@ public sealed class QuicSessionServer : IAsyncDisposable
     /// 构造(M2-T7 裁定 Option A,准入谓词):响应方握手的信任判定交给 <paramref name="admissionPredicate"/>——
     /// 入参为已验签、已归一化的小写发起方指纹;返回 true 准入会话(信任决策由调用方随后完成),false 则与列表构造的
     /// 拒绝同式。谓词在握手流程内被调用,须轻量且不得抛出(抛出 = 该连接 fail-closed,异常上抛给 AcceptAsync 调用方)。
-    /// 监听行为与列表构造完全一致。
+    /// 监听行为与列表构造完全一致;<paramref name="handshakeTimeout"/> 语义与列表构造相同。
     /// </summary>
-    public QuicSessionServer(IPEndPoint listenEndPoint, NodeIdentity identity, Func<string, bool> admissionPredicate)
+    public QuicSessionServer(
+        IPEndPoint listenEndPoint,
+        NodeIdentity identity,
+        Func<string, bool> admissionPredicate,
+        TimeSpan? handshakeTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(listenEndPoint);
         ArgumentNullException.ThrowIfNull(identity);
@@ -63,8 +78,18 @@ public sealed class QuicSessionServer : IAsyncDisposable
         _identity = identity;
         _acceptedFingerprints = [];
         _admissionPredicate = admissionPredicate;
+        _handshakeTimeout = NormalizeHandshakeTimeout(handshakeTimeout);
         _transportCertificate = QuicSessionTransport.CreateTransportCertificate();
         _listenTask = ListenAsync(listenEndPoint);
+    }
+
+    /// <summary>握手超时归一:null = 默认;显式给出必须为正。</summary>
+    private static TimeSpan NormalizeHandshakeTimeout(TimeSpan? handshakeTimeout)
+    {
+        var timeout = handshakeTimeout ?? DefaultHandshakeTimeout;
+        if (timeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(handshakeTimeout), timeout, "握手超时必须为正。");
+        return timeout;
     }
 
     private async Task<QuicListener> ListenAsync(IPEndPoint listenEndPoint)
@@ -101,12 +126,45 @@ public sealed class QuicSessionServer : IAsyncDisposable
     /// <summary>
     /// 接受一条连接:入站控制流上跑 Noise_XX 响应方握手 → SessionHello 协议协商 → 产出会话。
     /// 身份被拒以连接错误码 QNID 通知对端后原样上抛;其余失败一律不留可用连接。
+    /// 单连接的握手受构造时给定的 <see cref="_handshakeTimeout"/> 约束(M3A-T1):静默/慢对端超时后该连接被关闭、
+    /// 其握手任务被放弃,本方法继续接受下一条连接(监听不被拖住);其余失败原样上抛,行为与既往一致。
     /// </summary>
     public async Task<AuthenticatedSession> AcceptAsync(CancellationToken cancellationToken)
     {
         var listener = await _listenTask.WaitAsync(cancellationToken);
-        var connection = await listener.AcceptConnectionAsync(cancellationToken);
+        while (true)
+        {
+            var connection = await listener.AcceptConnectionAsync(cancellationToken);
+            // 握手走单连接生命周期令牌:超时取消它即可收掉该连接的在途握手,不影响调用方令牌与监听器
+            using var handshakeLifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var handshake = HandshakeAsync(connection, handshakeLifetime.Token);
+            try
+            {
+                return await handshake.WaitAsync(_handshakeTimeout, cancellationToken);
+            }
+            catch (TimeoutException)
+            {
+                // M3A-T1:单连接握手超时——关该连接、收场被放弃的握手,循环继续接受下一条连接
+                handshakeLifetime.Cancel();
+                await QuicSessionTransport.DisposeConnectionQuietlyAsync(connection);
+                await AbandonHandshakeAsync(handshake);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // 接受循环被停止:同样收场在途握手(其结果/失败不外溢为未观察任务异常),随取消上抛
+                handshakeLifetime.Cancel();
+                await AbandonHandshakeAsync(handshake);
+                throw;
+            }
+        }
+    }
 
+    /// <summary>
+    /// 单条连接的握手与协商(自 <see cref="AcceptAsync"/> 提取):入站控制流上 Noise_XX 响应方握手 → SessionHello
+    /// 协商 → 绑定输入流 → 产出会话。任何失败都不产出可用会话,失败路径自行关闭连接与流(与既往逐字一致)。
+    /// </summary>
+    private async Task<AuthenticatedSession> HandshakeAsync(QuicConnection connection, CancellationToken cancellationToken)
+    {
         QuicStream controlStream;
         try
         {
@@ -157,6 +215,26 @@ public sealed class QuicSessionServer : IAsyncDisposable
             await session.DisposeAsync();
             throw;
         }
+    }
+
+    /// <summary>
+    /// 收场被放弃的握手任务:竞速窗口边界上恰好完成的「孤儿会话」就地释放(连接已由超时路径关闭),
+    /// 握手自身的失败同样消化在此,不外溢为未观察任务异常。
+    /// </summary>
+    private static async Task AbandonHandshakeAsync(Task<AuthenticatedSession> handshake)
+    {
+        AuthenticatedSession? orphan;
+        try
+        {
+            orphan = await handshake;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            return; // 握手以其自身的失败清理收场(连接已由超时路径关闭)
+        }
+
+        if (orphan is not null)
+            await orphan.DisposeAsync();
     }
 
     public async ValueTask DisposeAsync()

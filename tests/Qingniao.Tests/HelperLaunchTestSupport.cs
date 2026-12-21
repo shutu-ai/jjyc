@@ -131,3 +131,33 @@ internal static class TestAccessToken
         int tokenType,
         out SafeAccessTokenHandle primaryToken);
 }
+
+/// <summary>
+/// <see cref="IJobObjectSupport"/> 的测试替身(M3A-T1):记录挂入调用并给出可观察的「Job 句柄」替身——
+/// 挂入即 <see cref="AssignCalls"/> 增一;「句柄释放」(助手退出挂钩 / 调用方显式释放)即 <see cref="Disposals"/> 增一。
+/// </summary>
+[SupportedOSPlatform("windows")]
+internal sealed class FakeJobObjectSupport : IJobObjectSupport
+{
+    private readonly bool _assignSucceeds = true;
+
+    /// <summary>按构造参数决定挂入是否「成功」(模拟 OS 拒绝:返回 null,降级为无 Job)。</summary>
+    public FakeJobObjectSupport(bool assignSucceeds = true) => _assignSucceeds = assignSucceeds;
+
+    /// <summary>挂入调用次数。</summary>
+    public int AssignCalls { get; private set; }
+
+    /// <summary>「Job 句柄」被释放的次数(助手退出挂钩与显式释放都计入)。</summary>
+    public int Disposals { get; private set; }
+
+    public IDisposable? TryAssignProcessToKillOnCloseJob(SafeProcessHandle processHandle)
+    {
+        AssignCalls++;
+        return _assignSucceeds ? new FakeJob(this) : null;
+    }
+
+    private sealed class FakeJob(FakeJobObjectSupport owner) : IDisposable
+    {
+        public void Dispose() => owner.Disposals++;
+    }
+}

@@ -53,6 +53,13 @@ public sealed record SessionCoordinatorOptions
     /// <summary>发出拒绝 / 占用类控制消息后,给查看端把消息读走的时间,随后才释放会话。</summary>
     public TimeSpan RefusalGracePeriod { get; init; } = TimeSpan.FromSeconds(2);
 
+    /// <summary>
+    /// Denied 重连退避(M3A-T1):本机用户明确拒绝(<c>denied</c>)一台设备后,同指纹在该时长内立即重连将被<b>静默丢弃</b>——
+    /// 不发 TrustPrompt、不认领会话、不回任何控制消息;期外恢复既有流程。0 = 关闭退避。询问超时(timeout)不触发退避:
+    /// 那是「人不在」,重连再次询问是期望行为。
+    /// </summary>
+    public TimeSpan DeniedReconnectBackoff { get; init; } = TimeSpan.FromSeconds(5);
+
     /// <summary>批准信任时记录的显示名(M2 中查看端主机名不可得,默认取指纹前 8 位)。</summary>
     public Func<string, string> DisplayNameForFingerprint { get; init; } = DefaultDisplayName;
 
@@ -71,6 +78,8 @@ public sealed record SessionCoordinatorOptions
             throw new ArgumentException("询问超时必须为正。");
         if (RefusalGracePeriod < TimeSpan.Zero)
             throw new ArgumentException("拒绝宽限期不能为负。");
+        if (DeniedReconnectBackoff < TimeSpan.Zero)
+            throw new ArgumentException("Denied 重连退避不能为负(0 = 关闭退避)。");
         ArgumentNullException.ThrowIfNull(DisplayNameForFingerprint);
     }
 }
@@ -115,6 +124,8 @@ public sealed class SessionCoordinator : IAsyncDisposable
 
     private readonly object _handlersGate = new();
     private readonly List<Task> _handlers = [];
+    private readonly object _deniedBackoffGate = new();
+    private readonly Dictionary<string, DateTimeOffset> _deniedBackoffUntil = new(StringComparer.Ordinal);
     private int _state = (int)SessionState.Idle;
     private string? _occupant;
     private int _runStarted;
@@ -218,6 +229,12 @@ public sealed class SessionCoordinator : IAsyncDisposable
         var fingerprint = session.RemoteFingerprint;
         try
         {
+            if (IsDeniedBackoffActive(fingerprint))
+            {
+                _log.Warn($"[session] Denied 退避期内重连,静默丢弃:指纹 {fingerprint}。");
+                return; // 不询问、不认领、不回任何消息:调用方 finally 释放连接
+            }
+
             if (!TryOccupy(fingerprint))
             {
                 _log.Warn($"[session] 已有会话进行中,回绝并发连接:指纹 {fingerprint}");
@@ -269,6 +286,7 @@ public sealed class SessionCoordinator : IAsyncDisposable
         {
             case TrustState.Denied:
                 _log.Warn($"[session] 拒绝名单中的设备,直接断开:指纹 {fingerprint}");
+                ArmDeniedBackoff(fingerprint); // 先起窗再回绝:拒绝决定落定的同一时刻退避即生效
                 await RefuseAsync(relay, pumps, SessionControlMessages.SessionEnded(SessionEndReasons.Denied), token);
                 return;
             case TrustState.Unknown:
@@ -372,6 +390,7 @@ public sealed class SessionCoordinator : IAsyncDisposable
                 return true;
             case false:
                 _log.Warn($"[session] 本机用户拒绝未知设备:指纹 {fingerprint}。");
+                ArmDeniedBackoff(fingerprint); // 先起窗再回绝:拒绝决定落定的同一时刻退避即生效
                 await RefuseAsync(relay, pumps, SessionControlMessages.SessionEnded(SessionEndReasons.Denied), token);
                 return false;
             default:
@@ -413,6 +432,42 @@ public sealed class SessionCoordinator : IAsyncDisposable
         if (await relay.TrySendViewerControlAsync(message, cancellationToken))
             await pumps.WaitForViewerToCloseAsync(_options.RefusalGracePeriod, cancellationToken);
         await pumps.StopAsync();
+    }
+
+    // ---------------------------------------------------------------- Denied 退避(M3A-T1)
+
+    /// <summary>拒绝决定落定时起窗:同指纹在 <see cref="SessionCoordinatorOptions.DeniedReconnectBackoff"/> 内重连被静默丢弃。顺手回收过期项。</summary>
+    private void ArmDeniedBackoff(string fingerprint)
+    {
+        if (_options.DeniedReconnectBackoff <= TimeSpan.Zero)
+            return; // 0 = 关闭退避
+
+        lock (_deniedBackoffGate)
+        {
+            var now = DateTimeOffset.UtcNow;
+            if (_deniedBackoffUntil.Count > 0)
+            {
+                var expired = _deniedBackoffUntil.Where(entry => entry.Value <= now).Select(entry => entry.Key).ToArray();
+                foreach (var key in expired)
+                    _deniedBackoffUntil.Remove(key);
+            }
+
+            _deniedBackoffUntil[fingerprint] = now + _options.DeniedReconnectBackoff;
+        }
+    }
+
+    /// <summary>该指纹是否处于退避期内;过期的窗口就地回收。</summary>
+    private bool IsDeniedBackoffActive(string fingerprint)
+    {
+        lock (_deniedBackoffGate)
+        {
+            if (!_deniedBackoffUntil.TryGetValue(fingerprint, out var until))
+                return false;
+            if (until > DateTimeOffset.UtcNow)
+                return true;
+            _deniedBackoffUntil.Remove(fingerprint);
+            return false;
+        }
     }
 
     // ---------------------------------------------------------------- 状态机
