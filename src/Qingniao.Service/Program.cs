@@ -119,7 +119,10 @@ if (!AclFile.EnsureHelperLogsDirectory(helperLogDirectory))
 await using var host = new YggdrasilHost(config, identity: identity);
 using var admin = new AdminSocketClient(port: config.AdminPort);
 var orchestrator = new LinkOrchestrator(admin);
-await using var advertiser = new MdnsAdvertiser(Environment.MachineName, config.MeshPort); // R2: nodeName = MachineName
+// M3A-T3:通告 TXT 增自身指纹(fp)/会话端口(sp)——设备目录主键与免指纹连接的数据源,
+// 由组合根注入服务身份指纹(NodeIdentity.Fingerprint,公开标识,不含密钥材料)。
+await using var advertiser = new MdnsAdvertiser(
+    Environment.MachineName, config.MeshPort, nodeIdentity.Fingerprint, config.SessionPort); // R2: nodeName = MachineName
 await using var discovery = new MdnsDiscovery();
 var scanner = new VpnCidrScanner();
 var runtime = new MeshRuntime(config, Environment.MachineName, host, advertiser, discovery, scanner, orchestrator); // I1: 自身名过滤

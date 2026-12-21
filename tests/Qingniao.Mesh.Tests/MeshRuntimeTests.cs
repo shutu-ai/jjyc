@@ -29,6 +29,34 @@ public class MeshRuntimeTests
     }
 
     [Fact]
+    public async Task StartAsync_HostSelfAddress_PushedToAdvertiserBeforeItsStart()
+    {
+        // M3A-T3:yggdrasil 就绪(overlay 地址已知)后、通告器启动前推送 SetOverlayAddress,
+        // 使初始通告即含 ov(免重建 profile 的重通告)。
+        MeshRuntimeFixture fixture = new();
+        fixture.Host.SelfAddress = "200:db8::a";
+        using CancellationTokenSource cts = new();
+
+        await fixture.Runtime.StartAsync(cts.Token);
+
+        Assert.Equal(new string?[] { "200:db8::a" }, fixture.Advertiser.OverlayAddresses);
+        Assert.Equal(new[] { "overlay", "start" }, fixture.Advertiser.Events);
+    }
+
+    [Fact]
+    public async Task StartAsync_HostWithoutSelfAddress_DoesNotTouchAdvertiserOverlay()
+    {
+        // overlay 未就绪(SelfAddress=null)时不触碰通告:后续 T5 降级/重试路径再推送。
+        MeshRuntimeFixture fixture = new(); // FakeHost.SelfAddress 默认 null
+        using CancellationTokenSource cts = new();
+
+        await fixture.Runtime.StartAsync(cts.Token);
+
+        Assert.Empty(fixture.Advertiser.OverlayAddresses);
+        Assert.Equal(new[] { "start" }, fixture.Advertiser.Events);
+    }
+
+    [Fact]
     public async Task StartAsync_Twice_Throws_MdnsInstancesMustNotRestart()
     {
         MeshRuntimeFixture fixture = new();
@@ -190,6 +218,8 @@ public class MeshRuntimeTests
         public int StartCount { get; private set; }
         public int StopCount { get; private set; }
 
+        public string? SelfAddress { get; set; }
+
         public Task StartAsync(CancellationToken ct)
         {
             StartCount++;
@@ -208,9 +238,22 @@ public class MeshRuntimeTests
         public int StartCount { get; private set; }
         public int StopCount { get; private set; }
 
+        /// <summary>SetOverlayAddress 收到的地址序列(含 null);空 = 从未被推送。</summary>
+        public List<string?> OverlayAddresses { get; } = [];
+
+        /// <summary>调用顺序痕迹:overlay=SetOverlayAddress,start=StartAsync。</summary>
+        public List<string> Events { get; } = [];
+
+        public void SetOverlayAddress(string? address)
+        {
+            OverlayAddresses.Add(address);
+            Events.Add("overlay");
+        }
+
         public Task StartAsync(CancellationToken ct)
         {
             StartCount++;
+            Events.Add("start");
             return Task.CompletedTask;
         }
 

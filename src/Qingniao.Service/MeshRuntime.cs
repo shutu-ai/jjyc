@@ -68,6 +68,13 @@ public sealed class MeshRuntime
         _started = true;
         _discovery.PeerFound += OnPeerFound;
         await _host.StartAsync(ct).ConfigureAwait(false);
+        if (_host.SelfAddress is { } overlayAddress)
+        {
+            // M3A-T3:overlay 就绪后、通告器启动前推送 ov——初始通告即携带,免去事后重通告;
+            // 未就绪(理论上不发生)不推送,留待 T5 降级/重试路径更新。
+            _advertiser.SetOverlayAddress(overlayAddress);
+        }
+
         await _advertiser.StartAsync(ct).ConfigureAwait(false);
         await _discovery.StartAsync(ct).ConfigureAwait(false);
     }

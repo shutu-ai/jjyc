@@ -12,11 +12,15 @@ namespace Qingniao.Mesh;
 public sealed record HostExitedEventArgs(int ProcessId, string? StdoutTail = null);
 
 /// <summary>
-/// yggdrasil 托管的最小抽象(R15,Task 14):仅暴露 MeshRuntime 组装所需的启停成员,
+/// yggdrasil 托管的最小抽象(R15,Task 14):仅暴露 MeshRuntime 组装所需的启停成员与
+/// overlay 自省地址(M3A-T3:MeshRuntime 据此更新 mDNS 通告的 ov 键)。
 /// 便于测试以假件注入。<see cref="YggdrasilHost"/> 为生产实现。
 /// </summary>
 public interface IYggdrasilHost
 {
+    /// <summary>当前子进程的自身 overlay(Yggdrasil)地址(IPv6 字符串);未就绪或进程退出时为 null。</summary>
+    string? SelfAddress { get; }
+
     /// <summary>写配置、拉起子进程并轮询 admin 至就绪。</summary>
     Task StartAsync(CancellationToken ct = default);
 
