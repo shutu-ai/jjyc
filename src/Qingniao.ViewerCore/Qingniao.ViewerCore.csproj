@@ -11,4 +11,10 @@
     <ProjectReference Include="..\Qingniao.Core\Qingniao.Core.csproj" />
   </ItemGroup>
 
+  <!-- M3A-T4:设备目录(查看端发现消费层)消费 LinkManager 的 IMdnsDiscovery/PeerDiscovered 与 AclFile
+       (经 Core);LinkManager 不回引本工程,无循环。 -->
+  <ItemGroup>
+    <ProjectReference Include="..\Qingniao.LinkManager\Qingniao.LinkManager.csproj" />
+  </ItemGroup>
+
 </Project>
