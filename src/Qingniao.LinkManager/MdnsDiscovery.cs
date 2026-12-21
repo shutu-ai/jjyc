@@ -271,8 +271,10 @@ public sealed class MdnsDiscovery : IMdnsDiscovery, IAsyncDisposable
     private void OnAnswerReceived(object? sender, MessageEventArgs e) => HandleAnswer(e.Message);
 
     /// <summary>
-    /// 解析通告 TXT 字符串(M3A-T3 键约定):<c>fp</c>→指纹、<c>sp</c>→会话端口(非法值即 0)、
-    /// <c>ov</c>→overlay 地址;未知键与无分隔条目忽略,缺键即 null/0(旧版本对端容错)。
+    /// 解析通告 TXT 字符串(M3A-T3 键约定):<c>fp</c>→指纹(16hex 大小写不限,归一小写)、
+    /// <c>sp</c>→会话端口、<c>ov</c>→overlay 地址(IPv6)。TXT 来自不可信局域网:校验沿用写侧
+    /// 同一套契约(见 <see cref="MdnsAdvertiser"/>),不合法值一律视同缺键(null/0),畸形值
+    /// 不得进入消费方(设备目录主键/免指纹连接目标)。未知键与无分隔条目忽略。
     /// </summary>
     internal static (string? Fingerprint, int SessionPort, string? OverlayAddress) ParseTxt(
         IEnumerable<string> strings)
@@ -292,14 +294,16 @@ public sealed class MdnsDiscovery : IMdnsDiscovery, IAsyncDisposable
             string value = entry[(separator + 1)..];
             switch (key)
             {
-                case MdnsAdvertiser.FingerprintTxtKey:
-                    fingerprint = value;
+                case MdnsAdvertiser.FingerprintTxtKey
+                    when MdnsAdvertiser.TryNormalizeFingerprint(value, out var fingerprintValue):
+                    fingerprint = fingerprintValue;
                     break;
                 case MdnsAdvertiser.SessionPortTxtKey
-                    when int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var port):
+                    when int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var port)
+                        && MdnsAdvertiser.IsValidServicePort(port):
                     sessionPort = port;
                     break;
-                case MdnsAdvertiser.OverlayAddressTxtKey:
+                case MdnsAdvertiser.OverlayAddressTxtKey when MdnsAdvertiser.IsOverlayAddress(value):
                     overlay = value;
                     break;
             }

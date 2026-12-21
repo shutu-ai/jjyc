@@ -84,10 +84,9 @@ public sealed class MdnsAdvertiser : IMdnsAdvertiser, IAsyncDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(nodeName);
         ArgumentOutOfRangeException.ThrowIfLessThan(meshPort, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(meshPort, 65535);
-        if (sessionPort is { } port)
+        if (sessionPort is { } port && !IsValidServicePort(port))
         {
-            ArgumentOutOfRangeException.ThrowIfLessThan(port, 1);
-            ArgumentOutOfRangeException.ThrowIfGreaterThan(port, 65535);
+            throw new ArgumentOutOfRangeException(nameof(sessionPort), port, "会话端口须在 [1, 65535]");
         }
 
         _nodeName = nodeName;
@@ -167,14 +166,20 @@ public sealed class MdnsAdvertiser : IMdnsAdvertiser, IAsyncDisposable
     public void SetOverlayAddress(string? address)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        string? normalized =
-            string.IsNullOrWhiteSpace(address) ? null : ValidateOverlayAddress(address);
+        if (string.IsNullOrWhiteSpace(address))
+        {
+            address = null; // 空白与 null 同义:省略 ov 键
+        }
+        else if (!IsOverlayAddress(address))
+        {
+            throw new ArgumentException($"overlay 地址须为 IPv6 地址,实际: \"{address}\"", nameof(address));
+        }
 
         TXTRecord txt = _profile.Resources.OfType<TXTRecord>().Single();
         txt.Strings.RemoveAll(s => s.StartsWith(OverlayAddressTxtKey + "=", StringComparison.Ordinal));
-        if (normalized is not null)
+        if (address is not null)
         {
-            _profile.AddProperty(OverlayAddressTxtKey, normalized);
+            _profile.AddProperty(OverlayAddressTxtKey, address);
         }
 
         if (_started)
@@ -183,17 +188,27 @@ public sealed class MdnsAdvertiser : IMdnsAdvertiser, IAsyncDisposable
         }
     }
 
-    /// <summary>overlay 地址须为可解析的 IPv6(Yggdrasil 地址恒为 IPv6);其余一律拒绝,fail-fast。</summary>
-    private static string ValidateOverlayAddress(string address)
+    /// <summary>指纹契约:16 个十六进制字符(大小写不限),归一为小写。读侧不合法视同缺键,写侧抛错——两侧共用本判定防漂移。</summary>
+    internal static bool TryNormalizeFingerprint(string fingerprint, out string normalized)
     {
-        if (!IPAddress.TryParse(address, out IPAddress? parsed)
-            || parsed.AddressFamily != AddressFamily.InterNetworkV6)
+        string candidate = fingerprint.ToLowerInvariant();
+        if (candidate.Length == 16 && candidate.All(IsHexDigit))
         {
-            throw new ArgumentException($"overlay 地址须为 IPv6 地址,实际: \"{address}\"", nameof(address));
+            normalized = candidate;
+            return true;
         }
 
-        return address;
+        normalized = string.Empty;
+        return false;
     }
+
+    /// <summary>overlay 地址契约:可解析的 IPv6(Yggdrasil 地址恒为 IPv6)。读侧不合法视同缺键,写侧抛错——两侧共用本判定防漂移。</summary>
+    internal static bool IsOverlayAddress(string address) =>
+        IPAddress.TryParse(address, out IPAddress? parsed)
+        && parsed.AddressFamily == AddressFamily.InterNetworkV6;
+
+    /// <summary>会话端口契约:[1, 65535]。读侧越界视同缺键,写侧抛错——两侧共用本判定防漂移。</summary>
+    internal static bool IsValidServicePort(int port) => port is >= 1 and <= 65535;
 
     /// <summary>
     /// 构造服务档案:实例名=节点名、服务名 _qingniao._udp、SRV 端口=meshPort、地址经
@@ -218,7 +233,13 @@ public sealed class MdnsAdvertiser : IMdnsAdvertiser, IAsyncDisposable
         profile.AddProperty(ProtocolVersionTxtKey, ProtocolVersionTxtValue);
         if (fingerprint is not null)
         {
-            profile.AddProperty(FingerprintTxtKey, NormalizeFingerprint(fingerprint));
+            if (!TryNormalizeFingerprint(fingerprint, out string normalized))
+            {
+                throw new ArgumentException(
+                    $"指纹须为 16 个十六进制字符,实际: \"{fingerprint}\"", nameof(fingerprint));
+            }
+
+            profile.AddProperty(FingerprintTxtKey, normalized);
         }
 
         if (sessionPort is not null)
@@ -227,19 +248,6 @@ public sealed class MdnsAdvertiser : IMdnsAdvertiser, IAsyncDisposable
         }
 
         return profile;
-    }
-
-    /// <summary>指纹归一为小写并校验形状(NodeFingerprint.Compute 恒产 16 个小写 hex,此处防御性复验)。</summary>
-    private static string NormalizeFingerprint(string fingerprint)
-    {
-        string normalized = fingerprint.ToLowerInvariant();
-        if (normalized.Length != 16 || !normalized.All(IsHexDigit))
-        {
-            throw new ArgumentException(
-                $"指纹须为 16 个十六进制字符,实际: \"{fingerprint}\"", nameof(fingerprint));
-        }
-
-        return normalized;
     }
 
     private static bool IsHexDigit(char c) =>

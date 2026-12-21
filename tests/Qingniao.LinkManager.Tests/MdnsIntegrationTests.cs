@@ -322,6 +322,45 @@ public sealed class MdnsDiscoveryTests
         Assert.Equal(0, MdnsDiscovery.ParseTxt(["sp=not-a-port"]).SessionPort);
     }
 
+    [Theory]
+    [InlineData("zzzzzzzzzzzzzzzz")]
+    [InlineData("abcdef")]
+    [InlineData("abcdef01234567890")]
+    [InlineData("")]
+    public void ParseTxt_MalformedFingerprint_YieldsNull(string fingerprint)
+    {
+        // M3A-T3 审查修复:TXT 来自不可信局域网,畸形 fp 视同缺键,不得进入设备目录(主键)消费方。
+        Assert.Null(MdnsDiscovery.ParseTxt([$"fp={fingerprint}"]).Fingerprint);
+    }
+
+    [Fact]
+    public void ParseTxt_UppercaseFingerprint_IsNormalizedToLowercase()
+    {
+        // 读侧契约与写侧同一套:16hex 大小写不限,归一小写。
+        Assert.Equal("abcdef0123456789", MdnsDiscovery.ParseTxt(["fp=ABCDEF0123456789"]).Fingerprint);
+    }
+
+    [Theory]
+    [InlineData("192.168.1.1")]
+    [InlineData("garbage")]
+    [InlineData("")]
+    public void ParseTxt_MalformedOverlay_YieldsNull(string overlay)
+    {
+        // 畸形 ov 视同缺键,不得进入免指纹连接(目标地址)消费方。
+        Assert.Null(MdnsDiscovery.ParseTxt([$"ov={overlay}"]).OverlayAddress);
+    }
+
+    [Theory]
+    [InlineData("-1")]
+    [InlineData("0")]
+    [InlineData("65536")]
+    [InlineData("99999")]
+    public void ParseTxt_SessionPortOutOfRange_YieldsZero(string sessionPort)
+    {
+        // 越界 sp 视同缺键(0),与写侧 [1, 65535] 契约一致。
+        Assert.Equal(0, MdnsDiscovery.ParseTxt([$"sp={sessionPort}"]).SessionPort);
+    }
+
     [Fact]
     public void ParseTxt_EntryWithoutSeparator_IsIgnored()
     {
