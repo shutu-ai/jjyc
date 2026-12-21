@@ -13,6 +13,8 @@
   <!-- M2-T7:会话协调器的传输/助手拉起缝与管道协议内部件对单元测试可见(与 Core/Mesh/LinkManager/SelfCheck 同款) -->
   <ItemGroup>
     <InternalsVisibleTo Include="Qingniao.Tests" />
+    <!-- M3A-T5:MeshRuntime 重试链的测试同步缝(RetryWaitsForTesting)对 Mesh 测试工程可见 -->
+    <InternalsVisibleTo Include="Qingniao.Mesh.Tests" />
   </ItemGroup>
 
   <PropertyGroup>

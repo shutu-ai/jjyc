@@ -139,6 +139,23 @@ host.Exited += (_, e) =>
         line += $";最近一次重启失败: {restartError}";
     Console.Error.WriteLine(line);
 };
+// M3A-T5:mesh 状态横幅——Active/Degraded 如实可见(降级不得被误报为正常);处理器只打横幅(事件契约)。
+// Degraded 走 stderr(错误尾迹随行);Active 走 stdout。
+runtime.StateChanged += (_, e) =>
+{
+    switch (e.Current)
+    {
+        case MeshState.Active when host.SelfAddress is { } overlay:
+            Console.WriteLine($"[qng] mesh: Active({overlay})");
+            break;
+        case MeshState.Active:
+            Console.Error.WriteLine("[qng] mesh: Active,但 overlay 地址未知");
+            break;
+        case MeshState.Degraded:
+            Console.Error.WriteLine($"[qng] mesh: Degraded({e.Reason}),LAN 直连与发现不受影响");
+            break;
+    }
+};
 
 // ------------------------------------------------ M2-T7 会话:被控端接受查看端的加密会话(QUIC + Noise)
 // 准入谓词(裁定 Option A):拒绝名单在握手层即被拒(无会话无通道);受信与未知设备完成握手,未知者由协调器

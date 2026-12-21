@@ -6,6 +6,32 @@ using Qingniao.Mesh;
 namespace Qingniao.Service;
 
 /// <summary>
+/// mesh 子系统的运行状态(M3A-T5)。Starting 为构造后的初值:启动成功转 Active,yggdrasil 起不来转 Degraded,
+/// 停止后一律落 Stopped。Degraded 是<b>可用的降级态</b>:LAN 直连、mDNS 发现与会话不受影响,
+/// 仅 overlay(mesh)能力缺失,后台按退避重试 yggdrasil。
+/// </summary>
+public enum MeshState
+{
+    /// <summary>初始状态:启动尚未完成(成功 → Active;yggdrasil 起不来 → Degraded)。</summary>
+    Starting,
+
+    /// <summary>yggdrasil 就绪,overlay 可用(通告携带 ov 键)。</summary>
+    Active,
+
+    /// <summary>yggdrasil 起不来:LAN 直连、mDNS 发现与会话照常,后台退避重试中(通告省略 ov 键)。</summary>
+    Degraded,
+
+    /// <summary>已停止(幂等收尾完成;终态,不可复活)。</summary>
+    Stopped,
+}
+
+/// <summary><see cref="MeshRuntime.StateChanged"/> 的事件参数:一次状态跃迁及其前因(与 T7 会话状态跃迁同款)。</summary>
+/// <param name="Previous">跃迁前状态。</param>
+/// <param name="Current">跃迁后状态(与随后读取的 <see cref="MeshRuntime.State"/> 一致)。</param>
+/// <param name="Reason">进入 Degraded 的原因(ygg 错误尾迹,单行);其余跃迁为 null。</param>
+public sealed record MeshStateChangedEventArgs(MeshState Previous, MeshState Current, string? Reason);
+
+/// <summary>
 /// Phase 1 守护进程组装核心:托管 yggdrasil、mDNS 通告与发现的启停,把两个发现源
 /// (mDNS 通告、VPN 网段 TCP 扫描)的候选统一交给 <see cref="ILinkOrchestrator"/> 幂等注入。
 /// </summary>
@@ -14,9 +40,15 @@ namespace Qingniao.Service;
 /// mDNS 红线(T12):Advertiser/Discovery 一旦 Stop 再 Start 会静默失效(库清空事件处理器),
 /// 因此 <see cref="StartAsync"/> 只允许调用一次(重复调用抛 <see cref="InvalidOperationException"/>)。
 /// PeerFound 在 mDNS 接收线程上同步回调,处理器不得阻塞/做网络 I/O —— 内部分发到后台任务处理。
+/// M3A-T5:yggdrasil 是<b>可失败子系统</b>——其 StartAsync 失效不上抛,转 Degraded 并由本类的后台
+/// 退避重试循环(复用 <see cref="RestartBackoff"/>;稳定 5 分钟归零语义沿 <see cref="YggdrasilHost"/>)
+/// 继续拉起;成功即回 Active 并更新通告 ov。身份密钥损坏(P0-1)除外:仍 fail-closed 上抛。
 /// </remarks>
 public sealed class MeshRuntime
 {
+    /// <summary>稳定运行 ≥ 该时长后,重试退避序列归零(语义沿 YggdrasilHost)。</summary>
+    private static readonly TimeSpan StabilityResetAfter = TimeSpan.FromMinutes(5);
+
     private readonly MeshConfig _config;
     private readonly string _ownNodeName;
     private readonly IYggdrasilHost _host;
@@ -24,10 +56,25 @@ public sealed class MeshRuntime
     private readonly IMdnsDiscovery _discovery;
     private readonly IVpnCidrScanner _scanner;
     private readonly ILinkOrchestrator _orchestrator;
+    private readonly TimeProvider _time;
+    private readonly RestartBackoff _backoff;
+
+    /// <summary>状态锁:守卫 _state / _stopped / _started / _retryTask / _stabilityTimer 的全部读写。
+    /// 事件在锁外发出(见 <see cref="Transition"/>),处理器不得同步调用 StopAsync/StartAsync(见事件契约)。</summary>
+    private readonly object _stateGate = new();
+
+    /// <summary>后台重试的生存期令牌:StopAsync 取消,令重试等待与在途 ygg 启动尽快退出。</summary>
+    private readonly CancellationTokenSource _lifetimeCts = new();
+
+    private MeshState _state = MeshState.Starting;
     private bool _started;
     private bool _stopped;
+    private Task _retryTask = Task.CompletedTask;
+    private ITimer? _stabilityTimer;
+    private int _retryWaits;
 
-    /// <summary>注入全部协作方;config 提供 VPN 网段与 Mesh 端口;ownNodeName 用于过滤本机自身回流(I1),与通告方一致(= Environment.MachineName)。</summary>
+    /// <summary>注入全部协作方;config 提供 VPN 网段与 Mesh 端口;ownNodeName 用于过滤本机自身回流(I1),与通告方一致(= Environment.MachineName)。
+    /// time 供退避与稳定计时注入(测试用假时钟);缺省系统时钟。</summary>
     public MeshRuntime(
         MeshConfig config,
         string ownNodeName,
@@ -35,7 +82,8 @@ public sealed class MeshRuntime
         IMdnsAdvertiser advertiser,
         IMdnsDiscovery discovery,
         IVpnCidrScanner scanner,
-        ILinkOrchestrator orchestrator)
+        ILinkOrchestrator orchestrator,
+        TimeProvider? time = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentException.ThrowIfNullOrWhiteSpace(ownNodeName);
@@ -51,11 +99,33 @@ public sealed class MeshRuntime
         _discovery = discovery;
         _scanner = scanner;
         _orchestrator = orchestrator;
+        _time = time ?? TimeProvider.System;
+        _backoff = new RestartBackoff(_time);
+    }
+
+    /// <summary>mesh 子系统当前状态(构造后为 <see cref="MeshState.Starting"/>;跃迁经 <see cref="StateChanged"/> 通知)。</summary>
+    public MeshState State
+    {
+        get { lock (_stateGate) return _state; }
     }
 
     /// <summary>
+    /// 重试循环已登记到注入时钟上的退避等待轮数(每轮退避挂起前自增,一次)。
+    /// 供测试建立确定同步点:观察到 N 即第 N 轮退避已排程,推进假时钟必命中其计时器。
+    /// </summary>
+    internal int RetryWaitsForTesting => Volatile.Read(ref _retryWaits);
+
+    /// <summary>
+    /// mesh 状态跃迁事件。处理器契约:不得同步调用 <see cref="StopAsync"/>/<see cref="StartAsync"/>——
+    /// Degraded→Active 的跃迁在后台重试任务上发出,处理器里同步停止会让该任务等待自身,造成死锁
+    /// (与 PeerFound 的「不得阻塞」契约同款;组合根的处理器只打横幅)。
+    /// </summary>
+    public event EventHandler<MeshStateChangedEventArgs>? StateChanged;
+
+    /// <summary>
     /// 启动宿主:先订阅 PeerFound(启动期间的发现不丢),再依次起 yggdrasil → mDNS 通告 → mDNS 发现。
-    /// 只允许调用一次:mDNS 实例不可 Stop 后再 Start(见 remarks)。
+    /// yggdrasil 起不来不上抛(T5):转 Degraded(mDNS 照常启动,LAN 直连与发现不受影响)并转入后台退避重试;
+    /// 身份密钥损坏(P0-1)与调用方取消仍上抛。只允许调用一次:mDNS 实例不可 Stop 后再 Start(见 remarks)。
     /// </summary>
     public async Task StartAsync(CancellationToken ct)
     {
@@ -67,25 +137,65 @@ public sealed class MeshRuntime
 
         _started = true;
         _discovery.PeerFound += OnPeerFound;
-        await _host.StartAsync(ct).ConfigureAwait(false);
-        if (_host.SelfAddress is { } overlayAddress)
+
+        string? degradedReason = null;
+        try
         {
-            // M3A-T3:overlay 就绪后、通告器启动前推送 ov——初始通告即携带,免去事后重通告;
-            // 未就绪(理论上不发生)不推送,留待 T5 降级/重试路径更新。
+            await _host.StartAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw; // 调用方取消启动:照旧上抛,不是 ygg 自身失效
+        }
+        catch (IdentityKeyException)
+        {
+            throw; // P0-1 fail-closed:身份损坏必须拒绝启动,绝不降级带病运行
+        }
+        catch (Exception ex)
+        {
+            // T5:ygg 起不来不再上抛——LAN 直连、mDNS 发现与会话照常
+            degradedReason = Flatten(ex);
+        }
+
+        if (degradedReason is null && _host.SelfAddress is { } overlayAddress)
+        {
+            // M3A-T3:overlay 就绪后、通告器启动前推送 ov——初始通告即携带,免去事后重通告。
             _advertiser.SetOverlayAddress(overlayAddress);
         }
 
         await _advertiser.StartAsync(ct).ConfigureAwait(false);
         await _discovery.StartAsync(ct).ConfigureAwait(false);
+
+        if (degradedReason is null)
+        {
+            Transition(MeshState.Active, null);
+            ArmStabilityTimer();
+        }
+        else
+        {
+            Transition(MeshState.Degraded, degradedReason);
+            lock (_stateGate)
+            {
+                if (!_stopped)
+                    _retryTask = RetryLoopAsync(); // 后台退避重试(任务引用登记,供 StopAsync 等待)
+            }
+        }
     }
 
     /// <summary>
     /// 单轮 VPN 网段扫描:<c>ScanAsync(VpnCidrs, MeshPort)</c>,仅 IsOpen 的主机以 Source="vpn"
-    /// 交给编排器注入。取消语义遵循扫描器契约(T11):取消使流以 OperationCanceledException
-    /// 终止,此处不吞,向调用方传播。单候选注入失败(admin 暂不可达等)不中止本轮。
+    /// 交给编排器注入。仅 Active 期执行(T5):Degraded/未启动时静默跳过——mesh 不可达不改变
+    /// LAN 扫描的前提(vpn 网段候选经 ygg 注入,降级期注入无意义)。取消语义遵循扫描器契约(T11):
+    /// 取消使流以 OperationCanceledException 终止,此处不吞,向调用方传播。单候选注入失败
+    /// (admin 暂不可达等)不中止本轮。
     /// </summary>
     public async Task RunVpnScanCycleAsync(CancellationToken ct)
     {
+        if (State != MeshState.Active)
+        {
+            return;
+        }
+
         await foreach (ProbeResult result in _scanner
             .ScanAsync(_config.VpnCidrs, _config.MeshPort, ct)
             .ConfigureAwait(false))
@@ -116,18 +226,36 @@ public sealed class MeshRuntime
     }
 
     /// <summary>
-    /// 停止宿主:先退订 PeerFound,再停发现 → 停通告(发 goodbye)→ 停 yggdrasil。
-    /// 幂等;未启动过时直接返回。
+    /// 停止宿主:先取消后台重试并等其在途动作结束(重试成功的 ov 更新由此先于通告停止完成,无停止竞态),
+    /// 再停发现 → 停通告(发 goodbye)→ 停 yggdrasil。状态一律落 Stopped(从未启动也如实落,只是无子系统可收)。
+    /// 幂等:重复调用直接返回。
     /// </summary>
     public async Task StopAsync()
     {
-        if (!_started || _stopped)
+        Task retry;
+        bool wasStarted;
+        lock (_stateGate)
         {
-            return;
+            if (_stopped)
+            {
+                return;
+            }
+
+            _stopped = true;
+            wasStarted = _started;
+            retry = _retryTask;
+            _lifetimeCts.Cancel();
+            DisposeStabilityTimerLocked();
         }
 
-        _stopped = true;
+        Transition(MeshState.Stopped, null);
+        if (!wasStarted)
+        {
+            return; // 从未启动:无子系统可收(重试任务也必然尚未存在)
+        }
+
         _discovery.PeerFound -= OnPeerFound;
+        await retry.ConfigureAwait(false); // 在途重试(含成功路径的 ov 更新)结束后才拆子系统
         await _discovery.StopAsync().ConfigureAwait(false);
         await _advertiser.StopAsync().ConfigureAwait(false);
         await _host.StopAsync().ConfigureAwait(false);
@@ -172,4 +300,163 @@ public sealed class MeshRuntime
                 $"[qng] mdns 候选注入失败 {e.NodeName} ({e.Address}): {ex.Message}");
         }
     }
+
+    // ------------------------------------------------------------ M3A-T5:降级与后台重试
+
+    /// <summary>
+    /// Degraded 期的 ygg 后台重试循环(单链不重叠,仅由 Degraded 启动路径创建一次):
+    /// 按 <see cref="RestartBackoff"/> 退避(1s、2s、4s…封顶 60s)重试宿主启动;成功即回 Active
+    /// 并更新通告 ov(T3:通告已启动 → SetOverlayAddress 同步约 1 秒,只发生在本后台线程,
+    /// 绝不在 mDNS 接收线程 / 会话接受路径)。停止(令牌取消或已停)即退出,不再重试。
+    /// </summary>
+    private async Task RetryLoopAsync()
+    {
+        CancellationToken ct = _lifetimeCts.Token;
+        var attempt = 0;
+        while (true)
+        {
+            TimeSpan delay;
+            lock (_stateGate)
+            {
+                if (_stopped || _state != MeshState.Degraded)
+                {
+                    return;
+                }
+
+                delay = _backoff.NextDelay();
+            }
+
+            try
+            {
+                await DelayAsync(delay, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return; // StopAsync 取消:静默退出
+            }
+
+            attempt++;
+            try
+            {
+                await _host.StartAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return; // 停止打断在途启动
+            }
+            catch (Exception ex)
+            {
+                // 单次重试失败:状态未变(Degraded),不发新事件;记录后续期,继续退避
+                Console.Error.WriteLine(
+                    $"[qng] mesh: yggdrasil 第 {attempt} 次重试失败,继续退避:{Flatten(ex)}");
+                continue;
+            }
+
+            try
+            {
+                if (!Transition(MeshState.Active, null))
+                {
+                    // 停止竞态:State 已落 Stopped(Transition 拒绝),本次成功的宿主交由
+                    // StopAsync 的 host.StopAsync 幂等收尾(接口契约幂等,覆盖在途成功)
+                    return;
+                }
+
+                if (_host.SelfAddress is { } overlay)
+                {
+                    try
+                    {
+                        _advertiser.SetOverlayAddress(overlay);
+                    }
+                    catch (Exception ex)
+                    {
+                        // 通告更新失败不回退 Active(ygg 确已就绪);ov 缺省即降级信号,读侧如实省略
+                        Console.Error.WriteLine($"[qng] mesh: 通告 ov 更新失败(保持 Active):{Flatten(ex)}");
+                    }
+                }
+
+                ArmStabilityTimer();
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // 跃迁事件处理器异常不得杀死本任务(StopAsync 还要等它收尾):记录后按 Active 收束退出
+                Console.Error.WriteLine($"[qng] mesh: Active 收束异常(保持 Active):{Flatten(ex)}");
+            }
+
+            return;
+        }
+    }
+
+    /// <summary>
+    /// 按注入时钟等待:计时器触发唤醒重试链,取消经令牌注册就地置取消态(取消线程同步收尾,
+    /// StopAsync 无需额外等待期)。计时器登记完成后、挂起前自增 <see cref="RetryWaitsForTesting"/>——
+    /// 观察到计数值即证明下一轮退避必已挂上注入时钟,测试可据此在假时钟推进间建立确定同步点
+    /// (续体在续上下文里可能改走线程池,不能靠「推进返回即已排程」的隐含假设)。
+    /// </summary>
+    private async Task DelayAsync(TimeSpan delay, CancellationToken ct)
+    {
+        TaskCompletionSource completion = new();
+        using ITimer timer = _time.CreateTimer(
+            _ => completion.TrySetResult(), null, delay, Timeout.InfiniteTimeSpan);
+        using CancellationTokenRegistration registration = ct.Register(
+            static (state, _) => ((TaskCompletionSource)state!).TrySetCanceled(), completion);
+        Interlocked.Increment(ref _retryWaits);
+        try
+        {
+            await completion.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            await timer.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// 状态跃迁:检查+置位同一临界区(禁止 Stopped 复活与同态重复事件),锁外发事件
+    /// (处理器慢/异常不拖住状态机;调用方以返回值判断跃迁是否发生)。从未停止的运行态才可跃迁。
+    /// </summary>
+    private bool Transition(MeshState next, string? reason)
+    {
+        EventHandler<MeshStateChangedEventArgs>? handlers;
+        MeshState previous;
+        lock (_stateGate)
+        {
+            if (_state == next || _state == MeshState.Stopped)
+            {
+                return false;
+            }
+
+            previous = _state;
+            _state = next;
+            handlers = StateChanged;
+        }
+
+        handlers?.Invoke(this, new MeshStateChangedEventArgs(previous, next, reason));
+        return true;
+    }
+
+    /// <summary>Active 后武装稳定计时器:稳定 ≥5 分钟归零退避(语义沿 YggdrasilHost);停止时作废。</summary>
+    private void ArmStabilityTimer()
+    {
+        lock (_stateGate)
+        {
+            if (_stopped)
+            {
+                return;
+            }
+
+            DisposeStabilityTimerLocked();
+            _stabilityTimer = _time.CreateTimer(
+                _ => _backoff.Reset(), null, StabilityResetAfter, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    private void DisposeStabilityTimerLocked()
+    {
+        _stabilityTimer?.Dispose();
+        _stabilityTimer = null;
+    }
+
+    /// <summary>异常消息单行化(横幅/日志行内不换行;尾随空白裁去)。</summary>
+    private static string Flatten(Exception ex) =>
+        ex.Message.Replace('\r', ' ').Replace('\n', ' ').Trim();
 }
