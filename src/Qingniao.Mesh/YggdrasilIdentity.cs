@@ -1,9 +1,8 @@
 using System.ComponentModel;
 using System.Diagnostics;
-using System.Security.AccessControl;
-using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
+using Qingniao.Core.Security;
 using IoDirectory = System.IO.Directory;
 using IoFile = System.IO.File;
 
@@ -97,7 +96,8 @@ public sealed class YggdrasilKeyFile : IYggdrasilIdentity
 
         try
         {
-            WriteKeyFileWithAcl(tempPath, pem); // ACL 先于内容落盘(文件自诞生起即最小权限)
+            // ACL 先于内容落盘(文件自诞生起即最小权限);PEM 恰为 ASCII,无 BOM 无多余字节
+            AclFile.WriteTempWithAcl(tempPath, Encoding.ASCII.GetBytes(pem));
         }
         catch
         {
@@ -108,19 +108,17 @@ public sealed class YggdrasilKeyFile : IYggdrasilIdentity
         try
         {
             ct.ThrowIfCancellationRequested(); // 取消点 2:落位前——目标要么不出现、要么完整(原子)
-            IoFile.Move(tempPath, FilePath, overwrite: false);
+            // 落位(并发首启竞争失败 = 目标已被抢先落盘时,AclFile 清临时并静默让位),下方改走读路径
+            AclFile.MoveIntoPlace(tempPath, FilePath);
         }
-        catch (IOException) when (IoFile.Exists(FilePath))
+        catch (OperationCanceledException)
         {
-            // 并发首启:身份已被抢先落盘(overwrite:false 失败)——删临时、改走读路径
             TryDeleteFile(tempPath);
-            ReadValidatedKey();
-            return FilePath;
+            throw;
         }
         catch (UnauthorizedAccessException exception)
         {
-            // 权限/只读/防病毒锁定等落盘拒绝:清晰报错不吞
-            TryDeleteFile(tempPath);
+            // 权限/只读/防病毒锁定等落盘拒绝(临时文件已由 AclFile 清理):清晰报错不吞
             throw new IdentityKeyException(
                 $"身份密钥落盘被拒绝:{FilePath}({exception.Message})。" +
                 "检查权限/只读属性/防病毒锁定后人工恢复;方法见 README「身份与备份」。", exception);
@@ -128,15 +126,9 @@ public sealed class YggdrasilKeyFile : IYggdrasilIdentity
         catch (IOException exception)
         {
             // 如目标路径被同名目录占用、磁盘故障等:清晰报错不吞
-            TryDeleteFile(tempPath);
             throw new IdentityKeyException(
                 $"身份密钥无法落盘:{FilePath}({exception.Message})。" +
                 "检查路径占用/权限/磁盘后人工恢复;方法见 README「身份与备份」。", exception);
-        }
-        catch (OperationCanceledException)
-        {
-            TryDeleteFile(tempPath);
-            throw;
         }
 
         ReadValidatedKey(); // 写后复核(读端 fail-closed 校验兜底)
@@ -220,38 +212,17 @@ public sealed class YggdrasilKeyFile : IYggdrasilIdentity
     /// 已存在时幂等重挂同一受限 ACL(防早期版本以继承 ACL 建目录);重挂失败降级为忽略并继续——
     /// 密钥文件自身的 ACL 已保护内容,不得因目录 ACL 失败 fail-closed 拒启。
     /// 取舍:操作者对目录的定制 ACL 可能被重挂覆盖;如需彻底定制,先停守护进程再调整目录。
+    /// (M3A-T2:上述语义经共享助手 AclFile.EnsureDirectoryAcl 实现,本方法只做异常包域。)
     /// </summary>
     private void EnsureIdentityDirectory()
     {
-        if (!OperatingSystem.IsWindows())
-            throw new PlatformNotSupportedException("节点身份 ACL 仅支持 Windows(项目硬约束:Windows-only)。");
-
-        var security = new DirectorySecurity();
-        ApplyFullControlAcl(security, isDirectory: true);
-
-        if (IoDirectory.Exists(_directory))
-        {
-            try
-            {
-                new DirectoryInfo(_directory).SetAccessControl(security); // 幂等重挂
-            }
-            catch (Exception exception) when (
-                exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
-            {
-                // 降级忽略(见 XML 文档取舍):目录 ACL 挂不上不阻启动
-            }
-            return;
-        }
-
         try
         {
-            // 并发首启安全:目录已存在时按 CreateDirectory 语义幂等返回
-            new DirectoryInfo(_directory).Create(security);
+            AclFile.EnsureDirectoryAcl(_directory);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            if (IoDirectory.Exists(_directory))
-                return; // 被并发抢先创建:直接使用既有目录(ACL 由抢先者应用)
+            // 目录创建失败(AclFile 已处理幂等重挂降级与并发抢先):包领域异常,措辞与旧实现逐字一致
             throw new IdentityKeyException(
                 $"身份目录创建失败:{_directory}({exception.Message})。" +
                 "检查权限后人工创建;方法见 README「身份与备份」。", exception);
@@ -287,45 +258,6 @@ public sealed class YggdrasilKeyFile : IYggdrasilIdentity
                 // 单个文件清扫失败不影响主路径
             }
         }
-    }
-
-    /// <summary>受限 ACL:禁用继承,仅 SYSTEM / Administrators / 当前用户 = FullControl。</summary>
-    private static void ApplyFullControlAcl(FileSystemSecurity security, bool isDirectory)
-    {
-        if (!OperatingSystem.IsWindows())
-            throw new PlatformNotSupportedException("节点身份 ACL 仅支持 Windows(项目硬约束:Windows-only)。");
-        security.SetAccessRuleProtection(true, false);
-        IdentityReference?[] identities =
-        [
-            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, domainSid: null),
-            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, domainSid: null),
-            WindowsIdentity.GetCurrent().User, // 服务账户运行时即该服务账户,权限边界可解释
-        ];
-        foreach (var identity in identities)
-        {
-            if (identity is null)
-                continue;
-            security.AddAccessRule(isDirectory
-                ? new FileSystemAccessRule(identity, FileSystemRights.FullControl,
-                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-                    PropagationFlags.None, AccessControlType.Allow)
-                : new FileSystemAccessRule(identity, FileSystemRights.FullControl, AccessControlType.Allow));
-        }
-    }
-
-    /// <summary>把 PEM 写到 <paramref name="path"/>:建文件即挂受限 ACL(CreateNew + 安全描述符),WriteThrough 落盘。</summary>
-    private static void WriteKeyFileWithAcl(string path, string pem)
-    {
-        if (!OperatingSystem.IsWindows())
-            throw new PlatformNotSupportedException("节点身份 ACL 仅支持 Windows(项目硬约束:Windows-only)。");
-        var security = new FileSecurity();
-        ApplyFullControlAcl(security, isDirectory: false);
-        using var stream = new FileInfo(path).Create(
-            FileMode.CreateNew, FileSystemRights.FullControl, FileShare.None,
-            bufferSize: 4096, FileOptions.WriteThrough, security);
-        var bytes = Encoding.ASCII.GetBytes(pem); // 恰为 ASCII,无 BOM 无多余字节
-        stream.Write(bytes, 0, bytes.Length);
-        stream.Flush(flushToDisk: true);
     }
 
     internal static void TryDeleteFile(string path)

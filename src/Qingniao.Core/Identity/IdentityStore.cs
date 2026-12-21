@@ -1,7 +1,7 @@
-using System.Security.AccessControl;
 using System.Security.Cryptography;
-using System.Security.Principal;
 using System.Text;
+using Qingniao.Core.Logging;
+using Qingniao.Core.Security;
 using IoDirectory = System.IO.Directory;
 using IoFile = System.IO.File;
 
@@ -47,7 +47,9 @@ public sealed class IdentityStoreException : Exception
 /// 文件为 <c>&lt;directory&gt;\app-identity.keys</c>;ACL 与 T1 yggdrasil 密钥一致:目录与文件禁用继承,
 /// SYSTEM / Administrators / 当前用户 FullControl(不加 DPAPI)。fail-closed:已有文件长度/魔数/标签不符
 /// 即抛 <see cref="IdentityCorruptException"/>,绝不静默重生成(防止信任断裂);写入原子(temp + File.Move),
-/// 并发首启安全(竞争失败方改走读路径)。
+/// 并发首启安全(竞争失败方改走读路径)。目录与文件的受限 ACL 经共享助手
+/// <c>Qingniao.Core.Security.AclFile</c> 落地(M3A-T2 提取,行为与旧私有实现逐字一致);读路径校验文件 ACL,
+/// 与预期不符时 Warn 并纠正(内容不动,纠正失败降级继续——完整性由 SHA-256 标签 fail-closed 保护)。
 /// </summary>
 public sealed class IdentityStore
 {
@@ -67,12 +69,15 @@ public sealed class IdentityStore
     private const string KeyFileName = "app-identity.keys";
 
     private readonly string _directory;
+    private readonly ILog? _log;
 
     /// <param name="directory">身份目录(缺失时按受限 ACL 创建;已存在时幂等重挂同一受限 ACL)。</param>
-    public IdentityStore(string directory)
+    /// <param name="log">日志(读路径 ACL 校验/纠正的 Warn 落点;null = 静默)。</param>
+    public IdentityStore(string directory, ILog? log = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
         _directory = Path.GetFullPath(directory);
+        _log = log;
     }
 
     /// <summary>身份目录(绝对路径)。</summary>
@@ -92,7 +97,10 @@ public sealed class IdentityStore
         SweepStaleTempFiles();
 
         if (IoFile.Exists(FilePath))
+        {
+            EnsureFileAclOnRead(); // 读路径:文件 ACL 与预期不符时 Warn 并纠正(T2 提取任务新增,内容不动)
             return ReadValidated(); // 已有身份:fail-closed 校验(损坏即抛),绝不重生成
+        }
 
         WriteAtomicallyWithAcl(ToContainer(CreateNew()));
         return ReadValidated(); // 写后复核(读端 fail-closed 校验兜底)
@@ -170,35 +178,13 @@ public sealed class IdentityStore
     /// </summary>
     private void EnsureDirectory()
     {
-        if (!OperatingSystem.IsWindows())
-            throw new PlatformNotSupportedException("节点身份 ACL 仅支持 Windows(项目硬约束:Windows-only)。");
-
-        var security = new DirectorySecurity();
-        ApplyFullControlAcl(security, isDirectory: true);
-
-        if (IoDirectory.Exists(_directory))
-        {
-            try
-            {
-                new DirectoryInfo(_directory).SetAccessControl(security); // 幂等重挂
-            }
-            catch (Exception exception) when (
-                exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
-            {
-                // 降级忽略:目录 ACL 挂不上不阻启动
-            }
-            return;
-        }
-
         try
         {
-            // 并发首启安全:目录已存在时按 CreateDirectory 语义幂等返回
-            new DirectoryInfo(_directory).Create(security);
+            AclFile.EnsureDirectoryAcl(_directory);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            if (IoDirectory.Exists(_directory))
-                return; // 被并发抢先创建:直接使用既有目录(ACL 由抢先者应用)
+            // 目录创建失败(AclFile 已处理幂等重挂降级与并发抢先):包领域异常,措辞与旧实现逐字一致
             throw new IdentityStoreException(
                 $"节点身份目录创建失败:{_directory}({exception.Message})。" +
                 "检查权限后人工创建该目录再重启。", exception);
@@ -236,27 +222,28 @@ public sealed class IdentityStore
         }
     }
 
-    /// <summary>受限 ACL:禁用继承,仅 SYSTEM / Administrators / 当前用户 = FullControl(T1 同款)。</summary>
-    private static void ApplyFullControlAcl(FileSystemSecurity security, bool isDirectory)
+    /// <summary>
+    /// 读路径的文件 ACL 校验(M3A-T2):与预期受限 ACL 不符(如旧版本以继承 ACL 建文件、运维误改、
+    /// 服务账户更换)时 Warn 并重挂受限 ACL;校验/纠正失败(占用、拒绝等)再 Warn 一条后降级继续——
+    /// 身份内容完整性由 SHA-256 标签 fail-closed 保护,ACL 失败只是加固回退,不得阻启。
+    /// </summary>
+    private void EnsureFileAclOnRead()
     {
-        if (!OperatingSystem.IsWindows())
-            throw new PlatformNotSupportedException("节点身份 ACL 仅支持 Windows(项目硬约束:Windows-only)。");
-        security.SetAccessRuleProtection(true, false);
-        IdentityReference?[] identities =
-        [
-            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, domainSid: null),
-            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, domainSid: null),
-            WindowsIdentity.GetCurrent().User, // 服务账户运行时即该服务账户,权限边界可解释
-        ];
-        foreach (var identity in identities)
+        try
         {
-            if (identity is null)
-                continue;
-            security.AddAccessRule(isDirectory
-                ? new FileSystemAccessRule(identity, FileSystemRights.FullControl,
-                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
-                    PropagationFlags.None, AccessControlType.Allow)
-                : new FileSystemAccessRule(identity, FileSystemRights.FullControl, AccessControlType.Allow));
+            if (AclFile.HasFullControlAcl(FilePath))
+                return;
+            _log?.Warn(
+                "节点身份文件 ACL 与预期不符(应为 SYSTEM/Administrators/当前用户 FullControl、禁继承)," +
+                $"重挂受限 ACL:{FilePath}");
+            AclFile.ApplyFileAcl(FilePath);
+        }
+        catch (Exception exception) when (
+            exception is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            _log?.Warn(
+                "节点身份文件 ACL 校验/纠正失败,继续运行(内容完整性由 SHA-256 标签保护):" +
+                $"{FilePath}({exception.Message})。");
         }
     }
 
@@ -272,7 +259,7 @@ public sealed class IdentityStore
 
         try
         {
-            WriteFileWithAcl(tempPath, container);
+            AclFile.WriteTempWithAcl(tempPath, container);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -289,34 +276,16 @@ public sealed class IdentityStore
 
         try
         {
-            IoFile.Move(tempPath, FilePath, overwrite: false);
-        }
-        catch (IOException) when (IoFile.Exists(FilePath))
-        {
-            // 并发首启:身份已被抢先落盘——删临时,主流程改走读路径
-            TryDeleteFile(tempPath);
+            // 落位(并发首启竞争失败 = 目标已被抢先落盘时,AclFile 清临时并静默返回),主流程改走读路径
+            AclFile.MoveIntoPlace(tempPath, FilePath);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            TryDeleteFile(tempPath);
+            // 临时文件已由 AclFile 清理
             throw new IdentityStoreException(
                 $"节点身份文件无法落位:{FilePath}({exception.Message})。" +
                 "检查路径占用/权限/磁盘后重试。", exception);
         }
-    }
-
-    /// <summary>把容器字节写到 <paramref name="path"/>:建文件即挂受限 ACL(CreateNew + 安全描述符),WriteThrough 落盘。</summary>
-    private static void WriteFileWithAcl(string path, byte[] bytes)
-    {
-        if (!OperatingSystem.IsWindows())
-            throw new PlatformNotSupportedException("节点身份 ACL 仅支持 Windows(项目硬约束:Windows-only)。");
-        var security = new FileSecurity();
-        ApplyFullControlAcl(security, isDirectory: false);
-        using var stream = new FileInfo(path).Create(
-            FileMode.CreateNew, FileSystemRights.FullControl, FileShare.None,
-            bufferSize: 4096, FileOptions.WriteThrough, security);
-        stream.Write(bytes, 0, bytes.Length);
-        stream.Flush(flushToDisk: true);
     }
 
     /// <summary>尽力删除文件(临时文件清理);失败留给运维指引,不打断主异常路径(T1 同款)。</summary>

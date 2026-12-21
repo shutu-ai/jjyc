@@ -4,6 +4,7 @@ using System.Text;
 using Qingniao.Core;
 using Qingniao.Core.Identity;
 using Qingniao.Core.Logging;
+using Qingniao.Core.Security;
 using Qingniao.Core.Transport;
 using Qingniao.LinkManager;
 using Qingniao.Mesh;
@@ -79,7 +80,7 @@ catch (ArgumentException ex)
 NodeIdentity nodeIdentity;
 try
 {
-    nodeIdentity = new IdentityStore(config.IdentityDir).GetOrCreate();
+    nodeIdentity = new IdentityStore(config.IdentityDir, Log.ForComponent("identity")).GetOrCreate();
 }
 catch (Exception ex) when (ex is IdentityCorruptException or IdentityStoreException)
 {
@@ -108,6 +109,12 @@ var helperExePath = launch.HelperExePath ?? Path.Combine(AppContext.BaseDirector
 var helperLogDirectory = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Qingniao", "logs");
 var log = Log.ForComponent("service");
+
+// M3A-T2:助手日志目录对交互用户放开写权限(WTS 服务形态的助手以交互用户身份自行创建/追加
+// helper-<date>.log,写入失败静默不报错——见 HelperLogRedirect 与 AclFile 类注释;身份目录的受限
+// ACL 不含该主体,不在此放开则助手日志会静默写不进去)。失败只 Warn:日志故障不打断业务。
+if (!AclFile.EnsureHelperLogsDirectory(helperLogDirectory))
+    log.Warn($"[qng] 助手日志目录创建或挂 ACL 失败,助手日志可能无法落盘:{helperLogDirectory}");
 
 await using var host = new YggdrasilHost(config, identity: identity);
 using var admin = new AdminSocketClient(port: config.AdminPort);
