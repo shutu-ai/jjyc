@@ -1,5 +1,8 @@
+using System.IO;
 using System.Runtime.Versioning;
 using System.Security.Principal;
+using System.Text.Json;
+using Qingniao.Core.Ipc;
 using Qingniao.Core.Logging;
 using Qingniao.Service.Ipc;
 using Qingniao.Viewer.Tray;
@@ -140,7 +143,7 @@ public class TrustPromptClientTests
     }
 
     [Fact]
-    public async Task Disconnect_TriggersReconnectWithBackoff_AndNextPromptStillArrives()
+    public async Task ProtocolViolation_TriggersOfflineWarnAndBackoff_AndNextPromptStillArrives()
     {
         var pipeName = NewPipeName();
         await using var server = NewServer(pipeName);
@@ -148,36 +151,32 @@ public class TrustPromptClientTests
         await using var client = NewClient(pipeName, log);
         var promptSource = new TaskCompletionSource<TrustPromptRequestEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
         client.PromptReceived += (_, eventArgs) => promptSource.TrySetResult(eventArgs);
-        var states = new List<TrustChannelState>();
         var offlineObserved = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         client.ChannelStateChanged += (_, eventArgs) =>
         {
-            lock (states)
-                states.Add(eventArgs.State);
             if (eventArgs.State == TrustChannelState.Offline)
                 offlineObserved.TrySetResult(true);
         };
         client.Start();
 
-        // 首连挂机后由服务端主动断开(托盘崩溃 / 服务重启的管道语义对偶)
-        var first = await Within(server.WaitForClientAsync(Short, CancellationToken.None));
-        await first.DisposeAsync();
+        await using var connection = await Within(server.WaitForClientAsync(Short, CancellationToken.None));
+
+        // 挂机连接上冒出非询问帧(命令应答 / 坏形状一律同罪):fail-closed 协议违例 → Warn + Offline + 1s 退避重连
+        // (对照:服务端用毕的干净断开属预期收尾,见 CleanEofAfterAnsweredPrompt 用例,不走本路径)
+        await connection.WriteControlAsync(
+            new HelperControlMessage { Type = "ok", Body = JsonSerializer.SerializeToElement(new { }) },
+            CancellationToken.None);
         await Within(offlineObserved.Task);
 
-        // 1s 退避后自动重连:新的挂机连接就位,后续询问照常可达
+        Assert.Contains(log.Warnings, line => line.Contains("一轮失败", StringComparison.Ordinal));
+
+        // 退避后自动重连:新的挂机连接就位,后续询问照常可达
         await using var second = await Within(server.WaitForClientAsync(Short, CancellationToken.None));
         var requestId = Guid.NewGuid().ToString("N");
         await second.WriteControlAsync(
             TrustIpcServer.CreateRequestMessage(FingerprintA, "设备-r", 60, requestId), CancellationToken.None);
         var prompt = await Within(promptSource.Task);
         Assert.Equal(requestId, prompt.RequestId);
-
-        lock (states)
-        {
-            Assert.Contains(TrustChannelState.Connected, states);
-            Assert.Contains(TrustChannelState.Offline, states);
-        }
-        Assert.Empty(log.Errors); // 断线重连是预期路径,不留错误
     }
 
     [Fact]
@@ -218,6 +217,76 @@ public class TrustPromptClientTests
     {
         // 测试进程以交互用户运行(非 SYSTEM):默认策略须对其返回 false(服务端核验的真值只留 Live 验证)
         Assert.False(TrustPromptClient.IsLocalSystemProcess(Environment.ProcessId));
+    }
+
+    [Fact]
+    public void TryGetProcessImagePath_ReturnsOwnExecutablePath()
+    {
+        // QueryFullProcessImageName 4 参签名的功能性验证(审查 R2:原声明多一伪参,x86 StdCall 会错位栈):
+        // 以受限查询权读回测试宿主自身镜像,路径须真实存在且指向 exe
+        var path = TrustPromptClient.TryGetProcessImagePath(Environment.ProcessId);
+
+        Assert.NotNull(path);
+        Assert.True(File.Exists(path), $"镜像路径应真实存在:{path}");
+        Assert.EndsWith(".exe", path, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task CleanEofAfterAnsweredPrompt_IsExpectedClose_NoOfflineNoWarn_ImmediateReattach()
+    {
+        var pipeName = NewPipeName();
+        await using var server = NewServer(pipeName);
+        var log = new CapturingLog();
+        await using var client = NewClient(pipeName, log);
+        var firstPrompt = new TaskCompletionSource<TrustPromptRequestEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondPrompt = new TaskCompletionSource<TrustPromptRequestEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstSeen = false;
+        client.PromptReceived += (_, eventArgs) =>
+        {
+            if (!Volatile.Read(ref firstSeen))
+            {
+                Volatile.Write(ref firstSeen, true);
+                firstPrompt.TrySetResult(eventArgs);
+            }
+            else
+            {
+                secondPrompt.TrySetResult(eventArgs);
+            }
+        };
+        var states = new List<TrustChannelState>();
+        client.ChannelStateChanged += (_, eventArgs) =>
+        {
+            lock (states)
+                states.Add(eventArgs.State);
+        };
+        client.Start();
+
+        // 第一轮完整问答:TrustBroker 的消费缝 = 服务端读应答后用毕即断(干净 EOF)
+        await using var connection = await Within(server.WaitForClientAsync(Short, CancellationToken.None));
+        var requestId1 = Guid.NewGuid().ToString("N");
+        await connection.WriteControlAsync(
+            TrustIpcServer.CreateRequestMessage(FingerprintA, "设备-e", 60, requestId1), CancellationToken.None);
+        var prompt1 = await Within(firstPrompt.Task);
+        Assert.Equal(requestId1, prompt1.RequestId);
+        await client.SendAnswerAsync(requestId1, approved: true, CancellationToken.None);
+        _ = await Within(connection.ReadAsync(CancellationToken.None)); // 服务端收到应答
+        await connection.DisposeAsync(); // TrustBroker finally:连接用毕即断
+
+        // 干净 EOF = 预期收尾:不退避、不掉 Offline,立即重挂机(服务端取用前已补位监听)
+        await using var reattached = await Within(server.WaitForClientAsync(TimeSpan.FromSeconds(3), CancellationToken.None));
+        await Task.Delay(TimeSpan.FromSeconds(1.5)); // 留出事件投递窗口,断言才有覆盖
+
+        // 第二轮询问照常可达
+        var requestId2 = Guid.NewGuid().ToString("N");
+        await reattached.WriteControlAsync(
+            TrustIpcServer.CreateRequestMessage(FingerprintA, "设备-f", 60, requestId2), CancellationToken.None);
+        var prompt2 = await Within(secondPrompt.Task);
+        Assert.Equal(requestId2, prompt2.RequestId);
+
+        lock (states)
+            Assert.DoesNotContain(TrustChannelState.Offline, states); // 服务在跑,通道不掉 Offline
+        Assert.DoesNotContain(log.Warnings, line => line.Contains("一轮失败", StringComparison.Ordinal));
+        Assert.Contains(log.Infos, line => line.Contains("用毕关闭", StringComparison.Ordinal));
     }
 
     [Theory]

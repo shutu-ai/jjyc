@@ -73,6 +73,8 @@ internal sealed class TrayHost : IDisposable
 
     private TrayServiceState _state = TrayServiceState.Offline;
 
+    private bool _disposed;
+
     public TrayHost(TrayHostActions actions)
     {
         ArgumentNullException.ThrowIfNull(actions);
@@ -82,9 +84,10 @@ internal sealed class TrayHost : IDisposable
     /// <summary>当前呈现的托盘状态(宿主装配与测试检视用)。</summary>
     public TrayServiceState State => _state;
 
-    /// <summary>启动托盘:生成状态图标、装配上下文菜单。只允许调用一次(在 UI 线程上)。</summary>
+    /// <summary>启动托盘:生成状态图标、装配上下文菜单。只允许调用一次(在 UI 线程上);已释放即拒绝。</summary>
     public void Start()
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         if (_icon is not null)
             throw new InvalidOperationException("TrayHost 已启动,不可重复 Start。");
 
@@ -101,19 +104,20 @@ internal sealed class TrayHost : IDisposable
         _icon.TrayMouseDoubleClick += (_, _) => _actions.OpenDeviceList();
     }
 
-    /// <summary>更新托盘状态(图标着色 + 提示文字)。须在 UI 线程上调用。</summary>
+    /// <summary>更新托盘状态(图标着色 + 提示文字)。须在 UI 线程上调用;未启动或已释放(退出期 Dispatcher 在途的迟到状态变更)静默放弃。</summary>
     public void SetState(TrayServiceState state)
     {
-        if (_icon is null)
-            throw new InvalidOperationException("TrayHost 未启动,不能更新状态。");
+        _state = state; // 未启动 / 已释放也如实记账(State 属性保持诚实)
+        if (_disposed || _icon is null)
+            return;
 
-        _state = state;
         _icon.ToolTipText = StateTooltips[state];
         _icon.IconSource = _icons[state];
     }
 
     public void Dispose()
     {
+        _disposed = true;
         _icon?.Dispose(); // 收图标(含其消息钩子)
         _icon = null;
     }

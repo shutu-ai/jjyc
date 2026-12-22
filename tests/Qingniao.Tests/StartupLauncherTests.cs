@@ -110,17 +110,34 @@ public class SingleInstanceGuardTests
     }
 
     [Fact]
-    public async Task SecondAcquireWithSameName_IsNotPrimary_AndExitCodeIsNonZero()
+    public void SecondAcquireWithSameName_IsNotPrimary_AndExitCodeIsNonZero()
     {
+        // 互斥体有线程亲和:同线程 WaitOne 是递归获取(恒真)——「二次实例」须是另一线程。
+        // 生产里两实例是两进程,线程 ID 必然不同;测试用专用线程持锁 + 测试线程二取,保证两线程 ID 不同。
+        // (实证踩坑:await 不钉线程——Task.Run 的 async lambda 在首个 await 即把线程归还线程池,
+        //  二例可被派到同一个线程 ID 上递归获取成功,假 "primary"。故持有者用阻塞式专用 Thread。)
         var mutexName = NewMutexName();
-        using var first = SingleInstanceGuard.TryAcquire(mutexName);
-        Assert.NotNull(first);
-        Assert.True(first.IsPrimaryInstance);
+        var ownerAcquired = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseOwner = new ManualResetEventSlim(false);
+        SingleInstanceGuard? acquired = null;
+        var owner = new Thread(() =>
+        {
+            acquired = SingleInstanceGuard.TryAcquire(mutexName);
+            ownerAcquired.TrySetResult(acquired is not null);
+            releaseOwner.Wait(); // 阻塞持锁:专用线程不回线程池,线程 ID 全程存活
+        });
+        owner.Start();
+        Assert.True(WaitFor(ownerAcquired.Task, TimeSpan.FromSeconds(15)));
+        Assert.NotNull(acquired);
+        Assert.True(acquired!.IsPrimaryInstance);
 
-        // 互斥体有线程亲和:同线程 WaitOne 是递归获取(恒真),「二次实例」须是另一线程(生产 = 另一进程)
-        using var second = await Task.Run(() => SingleInstanceGuard.TryAcquire(mutexName));
+        using var second = SingleInstanceGuard.TryAcquire(mutexName); // 测试线程 ≠ 持有线程
         Assert.Null(second); // 二次启动检测到既有实例
         Assert.NotEqual(0, SingleInstanceGuard.SecondInstanceExitCode); // 退出码非零(brief Step 1c)
+
+        releaseOwner.Set();
+        owner.Join(TimeSpan.FromSeconds(15));
+        acquired?.Dispose(); // 非获取线程释放:ReleaseMutex 的 ApplicationException 由 Dispose 按目标状态一致放行
     }
 
     [Fact]
@@ -152,14 +169,14 @@ public class SingleInstanceGuardTests
             _ = owned;
         });
         owner.Start();
-        Assert.True(WaitFor(ownerAcquired.Task, TimeSpan.FromSeconds(5)));
+        Assert.True(WaitFor(ownerAcquired.Task, TimeSpan.FromSeconds(15))); // 并行管道测试施压下线程调度留足余量
 
         // 持有期间:二次获取失败
         using (var whileHeld = SingleInstanceGuard.TryAcquire(mutexName))
             Assert.Null(whileHeld);
 
         releaseOwner.Set();
-        owner.Join(TimeSpan.FromSeconds(5));
+        owner.Join(TimeSpan.FromSeconds(15));
 
         // 崩溃残留的 abandoned 互斥体:接管成功(不抛、不永久锁死)
         using var afterCrash = SingleInstanceGuard.TryAcquire(mutexName);

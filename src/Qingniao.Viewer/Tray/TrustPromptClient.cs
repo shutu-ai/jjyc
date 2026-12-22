@@ -35,9 +35,10 @@ public sealed record TrustChannelStateEventArgs(TrustChannelState State);
 /// <c>TrustIpcServer</c> 同名契约)后<b>静默挂机</b>(绝不先开口——服务端按 250ms 意图嗅探窗把静默连接判为询问挂机),
 /// 收 <c>trust-request</c> 行转成 <see cref="PromptReceived"/> 事件,<see cref="SendAnswerAsync"/> 送回
 /// <c>trust-answer</c> 行(应答载荷与 TrustIpcServer.TryMatchAnswer 的解析契约一致)。
-/// <para><b>断线自动重连</b>(T6/R10 契约):连接被服务端用毕即断(每询问一次 attach),本类按 <see cref="ReconnectBackoff"/>
+/// <para><b>断线自动重连</b>(T6/R10 契约):已核验连接上的干净 EOF = 服务端「连接用毕即断」的每询问收尾——
+/// 记 Info、不掉 Offline、不退避,立即重挂机;其余失败(服务未装、协议违例、核验未过等)按 <see cref="ReconnectBackoff"/>
 /// (1 秒,远小于服务端 2s attach 窗口)退避重连;ERROR_PIPE_BUSY 由 <see cref="NamedPipeClientStream.ConnectAsync"/>
-/// 内部等待吸收,管道名不存在(服务未装)按离线持续重试,循环永不退出,只以 <see cref="DisposeAsync"/> 收场。</para>
+/// 内部等待吸收,循环永不退出,只以 <see cref="DisposeAsync"/> 收场。</para>
 /// <para><b>R9 残余裁定(服务端身份核验,fail-closed)</b>:连接后即刻取管道服务端 PID
 /// (<c>GetNamedPipeServerProcessId</c>)并经 <see cref="ServerProcessVerifier"/> 核验「这就是本机服务进程」——
 /// 生产默认策略(<see cref="DefaultServerPolicy"/>)= 进程令牌为 SYSTEM,或镜像路径与已安装服务
@@ -170,7 +171,7 @@ public sealed class TrustPromptClient : IAsyncDisposable
 
             var buffer = new char[bufferChars];
             uint length = (uint)buffer.Length; // in/out:size 先入缓冲容量,返回为实际长度
-            if (!QueryFullProcessImageName(process, 0, buffer, ref length, buffer.Length) || length == 0)
+            if (!QueryFullProcessImageName(process, 0, buffer, ref length) || length == 0)
                 return null;
 
             return new string(buffer, 0, (int)length);
@@ -311,6 +312,8 @@ public sealed class TrustPromptClient : IAsyncDisposable
         while (!cancellationToken.IsCancellationRequested)
         {
             Connection? connection = null;
+            var wasConnected = false;
+            var expectedClose = false;
             try
             {
                 var pipe = new NamedPipeClientStream(".", _pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
@@ -334,6 +337,7 @@ public sealed class TrustPromptClient : IAsyncDisposable
                     connection = new Connection(pipe, new HelperPipeCodec(pipe));
                     PublishConnection(connection);
                     ReportState(TrustChannelState.Connected, serverPid);
+                    wasConnected = true;
                     await ReadLoopAsync(connection, cancellationToken).ConfigureAwait(false);
                 }
             }
@@ -341,9 +345,16 @@ public sealed class TrustPromptClient : IAsyncDisposable
             {
                 return;
             }
+            catch (EndOfStreamException) when (wasConnected)
+            {
+                // 服务端 T6 契约「连接用毕即断」:每轮询问(应答送达或协调器放弃)都以服务端干净断开收尾——
+                // 属预期收尾,不记 Warn、不掉 Offline(服务明明在跑)、不退避,立即重挂机(服务端取用前已补位监听)
+                expectedClose = true;
+                _log.Info("[trust-tray] 询问通道被服务端用毕关闭(T6 每询问一次 attach 契约),立即重挂机。");
+            }
             catch (Exception exception) when (exception is not OutOfMemoryException)
             {
-                // 服务未装(管道名不存在)、服务端用毕断开(EOF)、协议违例、连接被并发展开替换……一律退避重连
+                // 服务未装(管道名不存在)、核验失败重试、协议违例、连接被并发展开替换……一律退避重连
                 _log.Warn($"[trust-tray] 询问通道一轮失败({exception.GetType().Name}:{exception.Message}),{ReconnectBackoff.TotalSeconds:0.#} 秒后重连。");
             }
             finally
@@ -354,6 +365,9 @@ public sealed class TrustPromptClient : IAsyncDisposable
                     await connection.Pipe.DisposeAsync().ConfigureAwait(false); // EOF / 违例 / 取消:管道一律就地关闭,不留半开实例
                 }
             }
+
+            if (expectedClose)
+                continue; // 干净收尾:跳过 Offline 与退避,马上重挂机
 
             ReportState(TrustChannelState.Offline, null);
             try
@@ -521,10 +535,12 @@ public sealed class TrustPromptClient : IAsyncDisposable
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint serverProcessId);
 
+    // 原生签名恰 4 参(HANDLE, DWORD, LPWSTR, PDWORD):早期声明曾多带一个 bufferSize 出参,
+    // x64 上靠调用约定巧合无害、x86 StdCall 会错位栈(审查裁定 R2,已去);lpdwSize 即 in/out 字符数。
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool QueryFullProcessImageName(
-        SafeProcessHandle process, uint flags, [Out] char[] text, ref uint length, int bufferSize);
+        SafeProcessHandle process, uint flags, [Out] char[] text, ref uint length);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern SafeProcessHandle OpenProcess(uint desiredAccess, [MarshalAs(UnmanagedType.Bool)] bool inheritHandle, uint processId);
