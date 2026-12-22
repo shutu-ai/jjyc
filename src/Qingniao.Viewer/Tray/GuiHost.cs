@@ -170,17 +170,18 @@ internal sealed class GuiHost : IAsyncDisposable
         }
     }
 
-    /// <summary>打开设备列表(M3A-T11 交付真窗;当前为占位说明窗)。菜单与二次启动激活共用本入口。</summary>
+    /// <summary>打开设备列表(M3A-T11 交付真窗):宿主导航窗(设备列表页 ↔ 会话视图)。菜单与二次启动激活共用本入口。</summary>
     public void OpenDeviceList()
     {
         ComponentLog.Info("[gui-host] 打开设备列表(托盘菜单 / 二次启动激活)。");
         if (FocusExisting(ref _deviceWindow))
             return;
 
-        // M3A-T11 交付设备列表窗口(一键连接);本任务先把发现装配就绪(T4 目录 + 网卡变更重建)
-        _deviceWindow = CreateWindow("设备列表 — jjyc",
-            "设备列表窗口在 M3A-T11 交付:此处将列出发现的设备并一键连接。\n\n"
-            + "本版托盘已装配设备发现(网卡变更自动重建 mDNS 实例),数据通路已就绪。");
+        // 目录提供者交缝而不交实例:网卡变更会整体重建目录(R7),窗口在刷新时换订阅
+        _deviceWindow = new MainWindow(new MainWindowContext(
+            DirectoryProvider: () => _directory,
+            SessionActiveChanged: SetSessionActive,
+            Log: ComponentLog));
         _deviceWindow.Show();
     }
 

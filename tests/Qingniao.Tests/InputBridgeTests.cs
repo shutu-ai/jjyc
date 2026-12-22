@@ -222,6 +222,88 @@ public class InputBridgeTests
         Assert.False(sender.Enqueue(new Wheel(1)));
     }
 
+    // ---------------------------------------------------------------- 输入闸:失焦释放全部按下态并暂停注入(T11 审批修订③)
+
+    [Fact]
+    public void Gate_PassesEventsThrough_AndTracksPressedKeysAndButtons()
+    {
+        var gate = new SessionInputGate();
+        var keyDown = new KeyScan(0x1E, up: false); // A
+        var extendedDown = new KeyScan(0x5A, up: false, extended: true); // 右 Shift(扩展)
+        var buttonDown = new MouseButton(MouseButton.Right, down: true);
+
+        // 放行原样;按下态被追踪(含扩展键位:同一扫描码的普通键与扩展键是两个独立状态)
+        Assert.Same(keyDown, gate.Observe(keyDown).Single());
+        Assert.Same(extendedDown, gate.Observe(extendedDown).Single());
+        Assert.Same(buttonDown, gate.Observe(buttonDown).Single());
+        Assert.Equal(3, gate.PressedCount);
+
+        var keyUp = new KeyScan(0x1E, up: true); // 抬起解除按下态(扩展位配对)
+        Assert.Same(keyUp, gate.Observe(keyUp).Single());
+        Assert.Equal(2, gate.PressedCount);
+        Assert.False(gate.IsSuspended);
+    }
+
+    [Fact]
+    public void Gate_SuspendReleasesAllPressedStates_InStableOrder_AndPausesInjection()
+    {
+        var gate = new SessionInputGate();
+        gate.Observe(new KeyScan(0x2A, up: false)); // 左 Shift(修饰键)
+        gate.Observe(new KeyScan(0x5A, up: false, extended: true)); // 右 Shift(扩展)
+        gate.Observe(new MouseButton(MouseButton.Right, down: true));
+
+        var releases = gate.Suspend();
+
+        // 释放事件:先全部按键(按扫描码序,扩展位原样),后鼠标键(按键码序)——顺序稳定可断言
+        Assert.Equal(
+            new InputEvent[]
+            {
+                new KeyScan(0x2A, up: true),
+                new KeyScan(0x5A, up: true, extended: true),
+                new MouseButton(MouseButton.Right, down: false),
+            },
+            releases);
+        Assert.Equal(0, gate.PressedCount); // 按下态已清零:不残留
+        Assert.True(gate.IsSuspended);
+
+        // 暂停期间:注入暂停,一切事件被丢弃(包括迟到的抬起——对应键已释放)
+        Assert.Empty(gate.Observe(new KeyScan(0x1E, up: true)));
+        Assert.Empty(gate.Observe(new MouseAbsolute(0.5, 0.5)));
+    }
+
+    [Fact]
+    public void Gate_SuspendWithNothingPressed_ReleasesNothing()
+    {
+        var gate = new SessionInputGate();
+        Assert.Empty(gate.Suspend());
+        Assert.True(gate.IsSuspended);
+    }
+
+    [Fact]
+    public void Gate_ResumeRestoresInjection_AfterFocusReturns()
+    {
+        var gate = new SessionInputGate();
+        gate.Observe(new KeyScan(0x1E, up: false));
+        var releases = gate.Suspend();
+        Assert.Single(releases); // 失焦释放:唯一的按下键被解除
+        Assert.True(gate.IsSuspended);
+        Assert.Empty(gate.Observe(new KeyScan(0x1F, up: true))); // 暂停期事件被丢弃
+
+        gate.Resume();
+        Assert.False(gate.IsSuspended);
+
+        var key = new KeyScan(0x1E, up: false);
+        Assert.Same(key, gate.Observe(key).Single()); // 重新聚焦:注入恢复
+        Assert.Equal(1, gate.PressedCount);
+    }
+
+    [Fact]
+    public void Gate_RejectsNullEvent()
+    {
+        var gate = new SessionInputGate();
+        Assert.Throws<ArgumentNullException>(() => gate.Observe(null!));
+    }
+
     /// <summary>记录型的发送委托:第一批被闸门挡住(让测试在泵发出第一批之前把后面的事件排进队列),可指定在某一批上失败。</summary>
     private sealed class RecordingSend
     {

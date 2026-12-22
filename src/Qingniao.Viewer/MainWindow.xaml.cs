@@ -4,19 +4,38 @@ using System.Windows;
 using System.Windows.Threading;
 using Qingniao.Core.Logging;
 using Qingniao.ViewerCore;
+using Qingniao.ViewerCore.Directory;
+using Qingniao.ViewerCore.Input;
 
 namespace Qingniao.Viewer;
 
+/// <summary>宿主窗口的装配上下文(M3A-T11):由 GUI 宿主(<see cref="Tray.GuiHost"/>)注入——目录提供者(网卡变更后
+/// 宿主会整体重建目录实例)、托盘的会话中标志回调与日志落点。窗口只经这些缝与宿主耦合。</summary>
+/// <param name="DirectoryProvider">当前设备目录(可能为 null:身份读取失败 / 重建失败时目录停摆)。</param>
+/// <param name="SessionActiveChanged">托盘状态输入:会话中(安全攸关事实)。</param>
+/// <param name="Log">查看端组件日志(宿主已按 GUI 形态双落点)。</param>
+internal sealed record MainWindowContext(
+    Func<DeviceDirectory?> DirectoryProvider,
+    Action<bool>? SessionActiveChanged,
+    ILog Log);
+
 /// <summary>
-/// 主控端窗口(M2-T10):目标输入(节点名或 overlay 地址)与目标指纹、连接 / 断开、视频渲染区(<see cref="RenderHost"/>)、
-/// 状态条(指纹对、输入响应 RTT 的 P50 / P95、呈现帧率)。会话逻辑在 <see cref="ViewerSession"/>,这里只有界面。
+/// 主控端宿主窗口(M3A-T11):设备列表页(一键连接)↔ 会话视图的宿主导航。列表与连接逻辑在
+/// <see cref="DeviceListViewModel"/>;会话视图沿用 M2——渲染区(<see cref="RenderHost"/>)、状态条(指纹对 /
+/// 输入响应 RTT 的 P50 / P95、呈现帧率)、键鼠捕获,外加审批修订的三件事:①渲染区按源分辨率等比 letterbox
+/// (<see cref="AspectFitDecorator"/>);②随窗口缩放等比缩放(同一装饰器的布局);③失焦即释放全部按下态并暂停注入
+/// (<see cref="SessionInputGate"/>)。审批等待期间沿用 M2「等待对方批准」文案,不设任何超时(R16)。
 /// <para>查看端的事件在泵线程上引发,一律切回界面线程;状态条按固定节拍读数(不逐帧刷新)。</para>
 /// </summary>
 public partial class MainWindow : Window
 {
     private static readonly TimeSpan StatusInterval = TimeSpan.FromMilliseconds(250);
 
-    private static readonly ILog ComponentLog = Log.ForComponent("viewer");
+    private readonly MainWindowContext _context;
+
+    private readonly DeviceListViewModel _list;
+
+    private readonly SessionInputGate _inputGate = new();
 
     private readonly DispatcherTimer _statusTimer;
 
@@ -32,83 +51,147 @@ public partial class MainWindow : Window
 
     private bool _closing;
 
-    private bool _busy;
-
-    public MainWindow()
+    internal MainWindow(MainWindowContext context)
     {
+        ArgumentNullException.ThrowIfNull(context);
         InitializeComponent();
+        _context = context;
+        _list = BuildViewModel();
+        ListPage.ViewModel = _list;
+        _list.SessionReady += List_SessionReady;
         RenderArea.Input += RenderArea_Input;
+        Activated += (_, _) => _inputGate.Resume(); // 重新聚焦:恢复注入(失焦时按下态已全部释放)
+        Deactivated += (_, _) => SuspendInput();
         _statusTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher) { Interval = StatusInterval };
         _statusTimer.Tick += (_, _) => RefreshStatus();
         _statusTimer.Start();
         LoadLocalFingerprintAsync();
     }
 
-    // ---------------------------------------------------------------- 连接 / 断开
+    // ---------------------------------------------------------------- 设备列表(一键连接)
 
-    private async void Connect_Click(object sender, RoutedEventArgs e)
+    private DeviceListViewModel BuildViewModel()
     {
-        if (_session is not null)
+        KnownHostsStore? knownHosts = null;
+        try
         {
+            knownHosts = new KnownHostsStore(KnownHostsStore.DefaultFilePath);
+        }
+        catch (KnownHostsStoreException exception)
+        {
+            // known-hosts 损坏 fail-closed(T8):禁连并把原因呈现在列表页,绝不当作无已知设备继续
+            _context.Log.Error("已知设备文件损坏(fail-closed:设备连接已禁用)。", exception);
+        }
+
+        return new DeviceListViewModel(
+            _context.DirectoryProvider,
+            knownHosts,
+            () => ViewerIdentity.Load(),
+            CreatePlanner,
+            ConnectDialogs(),
+            action => Dispatcher.BeginInvoke(action),
+            _context.Log);
+    }
+
+    /// <summary>生产拨号缝:按候选建窗上查看客户端(R2①:已确立会话随 DialResult 交付,ViewerSession 复用)。</summary>
+    private ConnectPlanner CreatePlanner() => new(
+        (candidate, identity, initiator, budget, cancellationToken) => ViewConnection.DialAsync(
+            () => new ViewClient(RenderArea.WindowHandle, _context.Log),
+            candidate,
+            identity,
+            initiator,
+            budget,
+            _context.Log,
+            cancellationToken));
+
+    /// <summary>确认对话框(首连 / 换名 / 身份变化):指纹核对文案 + 明确的是 / 否;拒绝即中止且不落盘。
+    /// 流程内部的续接在任意线程上恢复(ConfigureAwait(false)),弹窗必须显式归队界面线程。</summary>
+    private ConnectFlowDialogs ConnectDialogs() => new()
+    {
+        ConfirmFirstConnectAsync = (name, fingerprint) => ConfirmAsync(
+            $"首次连接「{name}」",
+            $"设备名:{name}\n对端指纹:{fingerprint}\n\n"
+            + "请与该设备上显示的指纹核对一致后再信任(网络通告不可作为信任依据)。\n信任并连接?"),
+        ConfirmRenameAsync = (oldName, newName, fingerprint) => ConfirmAsync(
+            "设备改名",
+            $"指纹 {fingerprint} 的设备\n原名「{oldName}」,现通告为「{newName}」。\n\n"
+            + $"更新信任记录(「{oldName}」迁移为「{newName}」)并连接?"),
+        ConfirmIdentityChangedAsync = (name, pinned, measured) => ConfirmAsync(
+            "设备身份变化",
+            $"「{name}」此前信任的指纹:{pinned}\n本次实测指纹:{measured}\n\n"
+            + "这不是同一个设备身份。仅当你确认这是同一台设备重装系统或更换密钥后,才应重新信任;\n"
+            + "否则请勿信任(可能是伪造通告或中间人)。重新信任并连接?"),
+    };
+
+    private Task<bool> ConfirmAsync(string title, string message) => Task.FromResult(
+        Dispatcher.Invoke(() =>
+            MessageBox.Show(this, message, title, MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No))
+        == MessageBoxResult.Yes);
+
+    private void List_SessionReady(DeviceEntry entry, DialResult dial)
+    {
+        if (_closing)
+        {
+            _ = DisposeQuietlyAsync(dial.Client); // 连接完成前窗口已关:不留会话
             return;
         }
 
-        SetBusy(true);
-        try
-        {
-            var fingerprint = FingerprintBox.Text.Trim();
-            var remote = await ViewerTarget.ResolveAsync(
-                ViewerTarget.Parse(TargetBox.Text, HeadlessCommandLineParser.DefaultPort),
-                CancellationToken.None);
-            var identity = await Task.Run(() => ViewerIdentity.Load());
-            _localFingerprint = identity.Fingerprint;
-            _remoteFingerprint = null;
-            SetState($"连接中 → {remote}(网络未就绪时会在时限内重试)");
-
-            var session = new ViewerSession(ComponentLog);
-            session.SessionEnded += Session_SessionEnded;
-            session.TrustPrompt += Session_TrustPrompt;
-            await session.ConnectAsync(remote, identity, fingerprint, RenderArea.WindowHandle, CancellationToken.None);
-            if (_closing)
-            {
-                await session.DisposeAsync(); // 连接期间窗口已被关:不留会话
-                return;
-            }
-
-            _session = session;
-            RenderArea.Attach(session.Client?.Presenter);
-            _lastFrames = 0;
-            _lastSampleAt = Stopwatch.GetTimestamp();
-            SetState("已连接");
-        }
-        catch (Exception exception) when (exception is not OutOfMemoryException)
-        {
-            ComponentLog.Error("连接失败。", exception);
-            SetState("连接失败:" + exception.Message);
-        }
-        finally
-        {
-            SetBusy(false);
-        }
+        var session = new ViewerSession(_context.Log);
+        session.SessionEnded += Session_SessionEnded;
+        session.TrustPrompt += Session_TrustPrompt;
+        session.FramePresented += Session_FramePresented;
+        session.Adopt(dial);
+        _session = session;
+        _remoteFingerprint = dial.ActualFingerprint;
+        RenderArea.Attach(session.Client?.Presenter);
+        ShowSessionView(entry.Name);
+        _context.SessionActiveChanged?.Invoke(true);
+        SetState("已连接");
     }
 
-    private async void Disconnect_Click(object sender, RoutedEventArgs e) => await DisconnectAsync();
+    // ---------------------------------------------------------------- 导航
+
+    private void ShowSessionView(string deviceName)
+    {
+        ListPage.Visibility = Visibility.Collapsed;
+        SessionTitle.Text = deviceName;
+        PathText.Text = "路径:" + (_session?.PathDisplay is { Length: > 0 } path ? path : "—");
+        BackButton.IsEnabled = true;
+    }
+
+    private void ShowListPage()
+    {
+        ListPage.Visibility = Visibility.Visible;
+        BackButton.IsEnabled = false;
+        SetState("未连接");
+        _list.NotifySessionEnded();
+        _list.Refresh(); // 会话期间目录可能有驱逐 / 拒绝(无事件):回列表即补看
+    }
+
+    // ---------------------------------------------------------------- 连接 / 断开(M2 语义)
+
+    private async void Back_Click(object sender, RoutedEventArgs e) => await DisconnectAsync();
 
     private async Task DisconnectAsync()
     {
         var session = _session;
         _session = null;
         RenderArea.Detach(); // 呈现器随 ViewClient 释放:先摘掉,不再碰它
+        _inputGate.Resume(); // 回到列表页:清掉暂停态(下次会话全新开始)
         if (session is not null)
         {
-            await session.DisposeAsync();
-            SetState("已断开");
+            await session.DisposeAsync(); // 查看端释放(被控端随即察觉断开并回到 Idle)
+            _context.SessionActiveChanged?.Invoke(false);
         }
+
+        ShowListPage();
     }
 
     protected override async void OnClosing(CancelEventArgs e)
     {
+        _statusTimer.Stop(); // 状态节拍随窗收场(Tick 捕获 this:不停则窗口滞留)
         _closing = true; // 连接还在进行时关窗:连上之后不留会话
+        _list.CancelConnect();
         if (_session is null)
         {
             base.OnClosing(e);
@@ -130,24 +213,59 @@ public partial class MainWindow : Window
         var ended = _session;
         _session = null;
         RenderArea.Detach();
-        SetState(e.Origin == ViewSessionEndOrigin.Remote
-            ? $"被控端结束会话:{e.Reason}"
-            : $"会话结束:{e.Reason}");
+        SetState(SessionEndCopy.Describe(e.Reason, e.Origin)); // R16(b):审批拒绝 / 超时按会话域失败如实点名
+        _context.SessionActiveChanged?.Invoke(false);
         if (ended is not null)
         {
             await ended.DisposeAsync();
         }
 
-        RefreshButtons();
+        // 留在会话视图如实展示结束原因;「断开并返回」仍可用(无会话时只导航,不再断开)
     }
 
     private void Session_TrustPrompt(object? sender, TrustPromptEventArgs e) =>
         Dispatcher.BeginInvoke(DispatcherPriority.Normal, () =>
             SetState($"已连接:等待对方批准({e.Timeout.TotalSeconds:0} 秒内无应答视为拒绝)"));
 
-    // ---------------------------------------------------------------- 状态条
+    private void Session_FramePresented(object? sender, FramePresentedEventArgs e) =>
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+        {
+            // 源分辨率到手(或变化):letterbox 重新排版(①);等比缩放由布局随窗口尺寸自动完成(②)
+            RenderFit.SourceWidth = e.Width;
+            RenderFit.SourceHeight = e.Height;
+        });
 
-    private void RenderArea_Input(Core.Input.InputEvent inputEvent) => _session?.SendInput(inputEvent);
+    // ---------------------------------------------------------------- 键鼠:闸 + 会话(失焦释放按下态,审批修订③)
+
+    private void RenderArea_Input(Core.Input.InputEvent inputEvent)
+    {
+        var session = _session;
+        if (session is null)
+        {
+            return;
+        }
+
+        foreach (var sendable in _inputGate.Observe(inputEvent))
+        {
+            session.SendInput(sendable);
+        }
+    }
+
+    /// <summary>窗口失焦(切窗 / 最小化):释放全部按下态(修饰键 / 鼠标键)并暂停注入,杜绝远端卡键卡标。
+    /// 释放事件必须先于暂停期被丢弃的任何输入到达远端;不再改动状态条(「等待对方批准」等文案不被覆盖,R16)。</summary>
+    private void SuspendInput()
+    {
+        var session = _session;
+        if (session is null)
+        {
+            return;
+        }
+
+        foreach (var release in _inputGate.Suspend())
+        {
+            session.SendInput(release);
+        }
+    }
 
     private void RefreshStatus()
     {
@@ -189,22 +307,18 @@ public partial class MainWindow : Window
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
-            ComponentLog.Error("读取查看端身份失败(fail-closed:不自动重生成)。", exception);
+            _context.Log.Error("读取查看端身份失败(fail-closed:不自动重生成)。", exception);
             _localFingerprint = "不可用";
         }
     }
 
     private void SetState(string state) => StateText.Text = state;
 
-    private void SetBusy(bool busy)
+    private static async Task DisposeQuietlyAsync(ViewClient? client)
     {
-        _busy = busy;
-        RefreshButtons();
-    }
-
-    private void RefreshButtons()
-    {
-        ConnectButton.IsEnabled = !_busy && _session is null;
-        DisconnectButton.IsEnabled = !_busy && _session is not null;
+        if (client is not null)
+        {
+            await client.DisposeAsync();
+        }
     }
 }
