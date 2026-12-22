@@ -70,6 +70,11 @@ internal static class HelperPipeSecurity
     /// 最多 1 个服务端实例(管道名已被占用即失败——冒名者无法抢先建出同名管道)。
     /// </summary>
     internal static NamedPipeServerStream CreateListeningPipe(string pipeName, IReadOnlyCollection<SecurityIdentifier> allowedSids) =>
+        CreateListeningPipe(pipeName, BuildPipeSecurity(allowedSids));
+
+    /// <summary>以显式安全描述符创建首个(也是唯一的)管道服务端实例并开始监听
+    /// (信任管道 M3A-T6:DACL 主体与连接时核验的应答主体解耦,描述符单独给定)。</summary>
+    internal static NamedPipeServerStream CreateListeningPipe(string pipeName, PipeSecurity pipeSecurity) =>
         NamedPipeServerStreamAcl.Create(
             pipeName,
             PipeDirection.InOut,
@@ -78,7 +83,7 @@ internal static class HelperPipeSecurity
             PipeOptions.Asynchronous,
             inBufferSize: InBufferBytes,
             outBufferSize: OutBufferBytes,
-            pipeSecurity: BuildPipeSecurity(allowedSids));
+            pipeSecurity: pipeSecurity);
 
     /// <summary>客户端是否属于允许主体:用户 SID 在允许集合内,或其令牌带管理员组。</summary>
     internal static bool IsClientAllowed(HelperClientIdentity client, IReadOnlyCollection<SecurityIdentifier> allowedSids) =>
@@ -122,6 +127,46 @@ internal static class HelperPipeSecurity
         if (!IsClientAllowed(identity, allowedSids))
         {
             rejection = $"管道客户端进程 {clientProcessId} 的用户 {identity.UserSid.Value} 不在管道允许主体内,拒绝连接。";
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// 连接即刻核验信任管道客户端身份(M3A-T6,<b>无 PID 钉扎</b>——托盘是任意用户进程,不同于被钉死 PID 的会话助手):
+    /// 读客户端进程令牌的用户 SID,须属于 <paramref name="allowedAnswererSids"/>(本机交互登录用户)。不通过时返回 false
+    /// 并给出可记入日志的拒绝原因(仅含 PID / SID 这类公开标识)。
+    /// <para>注意:会话助手侧 <see cref="IsClientAllowed"/> 的管理员旁路在此<b>不适用</b>——审批修订钉死合法授权主体 =
+    /// 本机交互登录用户:同机其他用户会话的提权进程(SID 不同)同样拒绝,SYSTEM 不代答审批。</para>
+    /// </summary>
+    internal static bool TryVerifyTrustClient(
+        SafePipeHandle pipe,
+        IReadOnlyCollection<SecurityIdentifier> allowedAnswererSids,
+        out HelperClientIdentity identity,
+        out string rejection)
+    {
+        identity = default;
+        rejection = string.Empty;
+        if (!GetNamedPipeClientProcessId(pipe, out var clientProcessId))
+        {
+            rejection = $"管道客户端进程查询失败(Win32={Marshal.GetLastWin32Error()}),拒绝连接。";
+            return false;
+        }
+
+        try
+        {
+            identity = QueryProcessIdentity(clientProcessId);
+        }
+        catch (Win32Exception exception)
+        {
+            rejection = $"管道客户端进程 {clientProcessId} 的身份查询失败:{exception.Message} 拒绝连接。";
+            return false;
+        }
+
+        if (!allowedAnswererSids.Contains(identity.UserSid))
+        {
+            rejection = $"管道客户端进程 {clientProcessId} 的用户 {identity.UserSid.Value} 不是本机交互登录用户(允许应答主体之外),拒绝连接。";
             return false;
         }
 

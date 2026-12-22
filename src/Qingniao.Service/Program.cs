@@ -165,18 +165,34 @@ runtime.StateChanged += (_, e) =>
 
 // ------------------------------------------------ M2-T7 会话:被控端接受查看端的加密会话(QUIC + Noise)
 // 准入谓词(裁定 Option A):拒绝名单在握手层即被拒(无会话无通道);受信与未知设备完成握手,未知者由协调器
-// 经控制消息 TrustPrompt 询问本机用户(控制台 Y/N,60 秒默认拒绝;M3 换托盘)。
+// 经控制消息 TrustPrompt 询问本机用户(60 秒默认拒绝;M3A-T6 起询问经托盘管道呈现,控制台退居兜底)。
 // 监听 [::](Yggdrasil overlay 地址是 IPv6);--listen 可改。
 var sessionEndPoint = new IPEndPoint(launch.ListenAddress ?? IPAddress.IPv6Any, config.SessionPort);
 await using var sessionServer = new QuicSessionServer(
     sessionEndPoint, nodeIdentity, fingerprint => trustList.Classify(fingerprint) != TrustState.Denied);
-// 控制台询问:进程内一个实例(唯一的标准输入读取任务随进程存活;M3 换托盘)
-var trustPrompt = new ConsoleTrustPrompt();
+// M3A-T6:信任询问首选路由到交互用户 GUI(托盘)——qingniao-tray-control 管道(DACL = SYSTEM + Administrators + Interactive;
+// 连接时核验客户端进程令牌用户 SID = 本机交互登录用户:服务形态取 WTS 活动会话,dev 形态回落当前进程用户,SYSTEM 不代答;
+// 首条消息后模拟复核沿 HelperConnection 先例)。attach 窗口(默认 2 秒)内无托盘客户端:控制台形态回落 ConsoleTrustPrompt,
+// 服务形态(无控制台)立即按拒绝(fail-closed,不占住单会话闸)。
+TrustIpcServer trustIpc;
+try
+{
+    trustIpc = new TrustIpcServer(log);
+}
+catch (Exception ex)
+{
+    // 管道名被另一实例占用等:询问无处呈现即无从批准,按启动类故障干净退出(fail-closed,不裸崩)
+    Console.Error.WriteLine($"[qng] 信任询问管道创建失败(是否有另一个实例在运行?): {ex.Message}");
+    return 2;
+}
+
+using var consoleTrustPrompt = new ConsoleTrustPrompt(); // 兜底:进程内一个实例(唯一的标准输入读取任务随进程存活)
+var trustBroker = new TrustBroker(trustIpc, consoleTrustPrompt, TrustBroker.DetectHasConsole(), log);
 await using var coordinator = new SessionCoordinator(
     new SessionCoordinatorOptions(),
     new QuicSessionAcceptor(sessionServer),
     trustList,
-    trustPrompt.AskAsync,
+    trustBroker.AskAsync,
     HelperEndpoints.Launching(
         new HelperEndpointOptions
         {
@@ -228,9 +244,9 @@ if (host.SelfKey is { } selfKey) // P0-1:身份就绪提示(只显示公钥前 1
     Console.WriteLine($"[qng] 身份密钥: {identity.FilePath}(公钥 {keyPrefix}…)");
 }
 
-// 指纹是公开标识:查看端连接前须与被控端操作者核对;未受信设备首次连接时本控制台会询问。
+// 指纹是公开标识:查看端连接前须与被控端操作者核对;未受信设备首次连接时询问本机用户(托盘 GUI,控制台兜底)。
 Console.WriteLine(
-    $"[qng] 本机指纹: {nodeIdentity.Fingerprint}(查看端须核对此指纹;未受信设备首次连接时在此询问 Y/N)");
+    $"[qng] 本机指纹: {nodeIdentity.Fingerprint}(查看端须核对此指纹;未受信设备首次连接时询问本机用户)");
 Console.WriteLine(
     $"[qng] 信任列表: {trustListPath}(受信 {trustList.Trusted.Count} 台,拒绝 {trustList.Denied.Count} 台);助手程序: {helperExePath}");
 
@@ -266,7 +282,8 @@ catch (OperationCanceledException) when (cts.IsCancellationRequested)
 }
 
 Console.WriteLine("[qng] 正在停止…");
-await coordinator.DisposeAsync(); // 活动会话以 shutdown 收尾:助手收到 SessionEnded 后被回收
+await coordinator.DisposeAsync(); // 活动会话以 shutdown 收尾:助手收到 SessionEnded 后被回收(在途信任询问随之了结)
+await trustIpc.DisposeAsync(); // 再关信任管道:先取消在途询问,后拆通道
 await runtime.StopAsync();
 Console.WriteLine("[qng] 已退出");
 return exitCode;
