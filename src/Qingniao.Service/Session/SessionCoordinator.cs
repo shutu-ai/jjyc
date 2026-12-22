@@ -229,9 +229,10 @@ public sealed class SessionCoordinator : IAsyncDisposable
     /// 按指纹断开其会话(M3A-T7 审批修订 R4:撤销信任的「会话终止」半):该指纹当前占用单会话闸
     /// (<c>Authenticating</c> 或 <c>Active</c>)时,释放其查看端连接——泵把连接失败转成「查看端断开」的结束信号,
     /// 会话沿<b>既有关停次序</b>收尾(助手收 <c>SessionEnded{{viewerDisconnected}}</c> 后被回收、状态回 Idle),
-    /// 不引入新的终止路径。没有该指纹的活动会话时原样返回 false(撤销本就允许没有活动会话)。
+    /// 不引入新的终止路径。没有该指纹的活动会话,或终止发起失败(<see cref="ISessionConnection.DisposeAsync"/> 抛出,
+    /// R14),原样返回 false——审计「撤销+会话终止」只按 true 记「是」。
     /// </summary>
-    /// <returns>是否确有该指纹的会话被终止(供审计「撤销+会话终止」)。</returns>
+    /// <returns>是否确有该指纹的会话被终止(供审计「撤销+会话终止」;R14:失败与无会话同样 false)。</returns>
     /// <exception cref="ArgumentException">指纹格式非法。</exception>
     public async Task<bool> DisconnectFingerprintAsync(string fingerprint)
     {
@@ -250,11 +251,28 @@ public sealed class SessionCoordinator : IAsyncDisposable
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
-            // 终止发起失败:会话仍由其自身路径收尾(泵失败 / 服务停止),如实留痕,不吞掉撤销已落盘的事实
-            _log.Error($"[session] 按指纹断开会话的终止发起失败(指纹 {normalized}),会话将由既有路径收尾。", exception);
+            // R14:终止未完成必须如实返回 false——撤销审计不得声称「会话终止=是」。会话仍由其自身路径收尾
+            // (泵失败 / 服务停止),撤销已落盘的事实不受影响,失败原因在此留痕。
+            _log.Error($"[session] 按指纹断开会话的终止发起失败(指纹 {normalized}),按未终止处置,会话将由既有路径收尾。", exception);
+            return false;
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// 清除该指纹的 Denied 重连退避窗(M3A-T7 审批裁定 R12:撤销语义的镜像——<c>undeny</c> = 移出拒绝表 <b>且</b>
+    /// 清除静默丢弃窗;否则窗内「解除拉黑后的立即重连」仍被静默丢弃,验收 M4「解除拉黑后可再连」不成立)。
+    /// 返回是否确有在途退避窗被清除(审计用)。
+    /// </summary>
+    /// <exception cref="ArgumentException">指纹格式非法。</exception>
+    public bool ClearDeniedBackoff(string fingerprint)
+    {
+        var normalized = TrustList.NormalizeFingerprint(fingerprint, nameof(fingerprint));
+        lock (_deniedBackoffGate)
+        {
+            return _deniedBackoffUntil.Remove(normalized);
+        }
     }
 
     // ---------------------------------------------------------------- 单条连接

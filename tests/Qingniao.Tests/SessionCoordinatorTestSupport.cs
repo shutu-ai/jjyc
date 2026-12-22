@@ -74,6 +74,10 @@ internal sealed class FakeSessionConnection : ISessionConnection
     /// <summary>DisposeAsync 实际执行的次数。</summary>
     public int DisposeCount => Volatile.Read(ref _disposeCount);
 
+    /// <summary>注入 DisposeAsync 的故障(R14 失败路径测试):非 null 时 DisposeAsync 在释放任何状态<b>之前</b>抛出
+    /// (连接存活,终止未完成)。null = 正常释放。</summary>
+    public Exception? DisposeFailure { get; set; }
+
     /// <summary>查看端 → 服务:推送一条控制消息。</summary>
     public void PushControl(ControlMessage message) => _controlIn.Writer.TryWrite(message);
 
@@ -111,6 +115,8 @@ internal sealed class FakeSessionConnection : ISessionConnection
     public ValueTask DisposeAsync()
     {
         Interlocked.Increment(ref _disposeCount);
+        if (DisposeFailure is not null)
+            throw DisposeFailure; // 同步抛出:await 侧照常捕获(R14 失败路径注入)
         var disposed = new ObjectDisposedException(nameof(FakeSessionConnection), "会话已释放(测试)。");
         _controlIn.Writer.TryComplete(disposed);
         _inputIn.Writer.TryComplete(disposed);

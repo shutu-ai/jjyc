@@ -149,13 +149,15 @@ internal sealed class TrustCommandSession
         {
             var terminated = await ExecuteAsync(command, fingerprint, () => executor.RevokeAsync(fingerprint));
             _log.Warn(
-                $"[trust-ipc] 信任命令 revoke:指纹 {fingerprint},撤销(→ 拒绝),会话终止={(terminated ? "是" : "无活动会话")};" +
-                Operator());
+                $"[trust-ipc] 信任命令 revoke:指纹 {fingerprint},撤销(→ 拒绝)," +
+                $"会话终止={(terminated ? "是" : "否(无活动会话或终止未完成)")};{Operator()}"); // R14:终止未完成不得记「是」
             return Ok();
         }
 
-        await ExecuteAsync(command, fingerprint, async () => executor.Undeny(fingerprint));
-        _log.Warn($"[trust-ipc] 信任命令 undeny:指纹 {fingerprint},解除拉黑(→ 未知);{Operator()}");
+        var cleared = await ExecuteAsync(command, fingerprint, () => executor.UndenyAsync(fingerprint));
+        _log.Warn(
+            $"[trust-ipc] 信任命令 undeny:指纹 {fingerprint},解除拉黑(→ 未知)," +
+            $"退避窗={(cleared ? "已清除" : "无在途退避窗")};{Operator()}"); // R12:退避窗口径随解除拉黑落审计
         return Ok();
     }
 

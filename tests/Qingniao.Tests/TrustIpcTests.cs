@@ -411,12 +411,18 @@ public class TrustIpcTests : IDisposable
         var (list, directory) = NewTempTrustList();
         _tempDirectories.Add(directory);
         list.Deny(FingerprintA);
-        await using var server = new TrustIpcServer(pipeName, [CurrentUserSid()], new TrustCommandProcessor(list, coordinator: null), new CapturingLog());
+        var log = new CapturingLog();
+        await using var server = new TrustIpcServer(pipeName, [CurrentUserSid()], new TrustCommandProcessor(list, coordinator: null), log);
         await using var client = await HelperPipeTestClient.ConnectAsync(pipeName, Short);
 
         var reply = await RoundTripCommandAsync(client, Command(TrustIpcServer.UndenyCommandType, FingerprintA));
         Assert.Equal(TrustIpcServer.OkReplyType, reply.Type);
         Assert.Equal(TrustState.Unknown, new TrustList(list.FilePath).Classify(FingerprintA)); // denied 移除 → unknown,落盘
+        Assert.Contains(log.Warnings, line => // 审计:解除拉黑 + 退避窗口径(R12)+ 操作者 SID
+            line.Contains("解除拉黑", StringComparison.Ordinal)
+            && line.Contains("退避窗", StringComparison.Ordinal)
+            && line.Contains(FingerprintA, StringComparison.Ordinal)
+            && line.Contains(CurrentUserSid().Value, StringComparison.Ordinal));
 
         var again = await RoundTripCommandAsync(client, Command(TrustIpcServer.UndenyCommandType, FingerprintA));
         Assert.Equal(TrustIpcServer.ErrorReplyType, again.Type); // 已不在拒绝表:错误应答(与 Undeny 的 ArgumentException 同口径)

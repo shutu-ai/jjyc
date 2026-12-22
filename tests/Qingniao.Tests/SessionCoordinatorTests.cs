@@ -162,6 +162,67 @@ public class SessionCoordinatorTests
         Assert.False(await harness.Coordinator.DisconnectFingerprintAsync(FingerprintA).WaitAsync(Short)); // 会话已不在:幂等返回 false
     }
 
+    [Fact]
+    public async Task Undeny_ClearsDeniedReconnectBackoff_ImmediateReconnectGetsPrompt()
+    {
+        // R12:undeny = 移出拒绝表 且 清除 Denied 重连退避窗(撤销语义的镜像)——否则窗内「解除拉黑后的立即重连」
+        // 仍被静默丢弃,验收 M4「解除拉黑后可再连」不成立。
+        await using var harness = CoordinatorHarness.Start(
+            seed: trust => trust.Trust(FingerprintA, "pc"),
+            options: new SessionCoordinatorOptions
+            {
+                RefusalGracePeriod = TimeSpan.FromMilliseconds(150),
+                DeniedReconnectBackoff = TimeSpan.FromSeconds(10), // 长窗:整个测试序列稳落窗内,结论不靠时序运气
+            });
+        var viewer = harness.Connect(FingerprintA);
+        await harness.NextStateAsync(SessionState.Active);
+        var helper = await SingleHelperAsync(harness);
+        await helper.Started.Task.WaitAsync(Short);
+
+        var processor = new TrustCommandProcessor(harness.TrustList, harness.Coordinator);
+        await processor.RevokeAsync(FingerprintA).WaitAsync(Short); // 撤销:Deny + 终止活动会话(R4)
+        await harness.NextStateAsync(SessionState.Idle, TimeSpan.FromSeconds(3));
+
+        var refused = harness.Connect(FingerprintA); // 撤销后重连:拒绝即断——这一幕起退避窗(M3A-T1)
+        var ended = await harness.WaitControlAsync(refused, SessionControlMessages.SessionEndedType);
+        Assert.Equal(SessionEndReasons.Denied, SessionControlMessages.ReadEndReason(ended));
+        await harness.NextStateAsync(SessionState.Idle);
+
+        Assert.True(await processor.UndenyAsync(FingerprintA).WaitAsync(Short)); // 解除拉黑:确有在途退避窗被清除
+
+        // 前窗内立即重连:得到 TrustPrompt(未被静默丢弃)——验收 M4「解除拉黑后可再连」
+        var reconnect = harness.Connect(FingerprintA);
+        await harness.NextStateAsync(SessionState.Authenticating);
+        var prompt = await harness.Prompt.NextRequestAsync().WaitAsync(Short);
+        Assert.Equal(FingerprintA, prompt.Fingerprint);
+
+        // 无在途退避窗的解除:如实返回 false(FingerprintB 直接落盘拒绝,未经拒绝回绝路径,不起窗)
+        harness.TrustList.Deny(FingerprintB);
+        Assert.False(await processor.UndenyAsync(FingerprintB).WaitAsync(Short));
+    }
+
+    [Fact]
+    public async Task DisconnectFingerprint_TeardownFails_ReturnsFalse_SessionEndsViaOwnPathOnly()
+    {
+        // R14:终止发起失败时如实返回 false——撤销审计不得声称「会话终止=是」;会话仍由其自身路径收尾。
+        await using var harness = CoordinatorHarness.Start(seed: trust => trust.Trust(FingerprintA, "pc"));
+        var viewer = harness.Connect(FingerprintA);
+        await harness.NextStateAsync(SessionState.Active);
+        var helper = await SingleHelperAsync(harness);
+        await helper.Started.Task.WaitAsync(Short);
+
+        viewer.DisposeFailure = new IOException("终止发起失败(测试)");
+        var processor = new TrustCommandProcessor(harness.TrustList, harness.Coordinator);
+        Assert.False(await processor.RevokeAsync(FingerprintA).WaitAsync(Short)); // Deny 已落盘,但终止未完成:审计不得记「是」
+        Assert.Equal(TrustState.Denied, harness.TrustList.Classify(FingerprintA));
+        Assert.Equal(SessionState.Active, harness.State); // 连接未被终止:会话仍在(如实未终止)
+
+        viewer.DisposeFailure = null;
+        viewer.Disconnect(); // 会话经自身路径(查看端断开)收尾
+        await harness.NextStateAsync(SessionState.Idle);
+        await helper.Ended.Task.WaitAsync(Short);
+    }
+
     // ---------------------------------------------------------------- 未知:TOFU 询问
 
     [Fact]

@@ -21,10 +21,11 @@ public interface ITrustCommandExecutor
     /// <exception cref="TrustListException">落盘失败(内存状态不变)。</exception>
     Task<bool> RevokeAsync(string fingerprint);
 
-    /// <summary><c>undeny</c>:把设备移出拒绝表(回未知)并落盘。</summary>
+    /// <summary><c>undeny</c>:把设备移出拒绝表(回未知)并落盘,且清除其 Denied 重连退避窗(R12,撤销语义的镜像);
+    /// 返回是否确有在途退避窗被清除(审计用)。</summary>
     /// <exception cref="ArgumentException">指纹格式非法,或拒绝表中没有该指纹。</exception>
     /// <exception cref="TrustListException">落盘失败(内存状态不变)。</exception>
-    void Undeny(string fingerprint);
+    Task<bool> UndenyAsync(string fingerprint);
 
     /// <summary><c>rename</c>:改受信设备的显示名并落盘(改名绝不创建受信,也不刷新信任记录时刻)。</summary>
     /// <exception cref="ArgumentException">指纹格式非法、显示名空白,或受信表中没有该指纹。</exception>
@@ -75,7 +76,15 @@ public sealed class TrustCommandProcessor : ITrustCommandExecutor
     }
 
     /// <inheritdoc/>
-    public void Undeny(string fingerprint) => _trustList.Undeny(fingerprint);
+    public async Task<bool> UndenyAsync(string fingerprint)
+    {
+        var normalized = TrustList.NormalizeFingerprint(fingerprint, nameof(fingerprint));
+        _trustList.Undeny(normalized); // 移出拒绝表并落盘(不在拒绝表 → ArgumentException → error 应答)
+        if (_coordinator is null)
+            return false; // 测试缝:无协调器即无退避窗
+
+        return _coordinator.ClearDeniedBackoff(normalized); // R12:解除拉黑须同时清除静默丢弃窗(验收 M4「解除拉黑后可再连」)
+    }
 
     /// <inheritdoc/>
     public void Rename(string fingerprint, string displayName) => _trustList.Rename(fingerprint, displayName);
