@@ -30,6 +30,9 @@
                 <DockPanel>
                     <Button x:Name="BackButton" DockPanel.Dock="Right" Content="断开并返回" MinWidth="96"
                             Margin="8,0,0,0" IsEnabled="False" Click="Back_Click" />
+                    <!-- 重连(M3A-T15):仅在自动重连三败后的诚实失败态亮起——手动单次重拨,不自动退避 -->
+                    <Button x:Name="ReconnectButton" DockPanel.Dock="Right" Content="重连" MinWidth="72"
+                            Margin="8,0,0,0" Visibility="Collapsed" Click="Reconnect_Click" />
                     <TextBlock x:Name="SessionTitle" DockPanel.Dock="Left" VerticalAlignment="Center"
                                Margin="12,0,6,0" Text="会话" FontWeight="SemiBold" />
                 </DockPanel>

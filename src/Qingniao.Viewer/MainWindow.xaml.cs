@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Threading;
+using Qingniao.Core.Identity;
 using Qingniao.Core.Logging;
 using Qingniao.ViewerCore;
 using Qingniao.ViewerCore.Directory;
@@ -25,6 +26,9 @@ internal sealed record MainWindowContext(
 /// 输入响应 RTT 的 P50 / P95、呈现帧率)、键鼠捕获,外加审批修订的三件事:①渲染区按源分辨率等比 letterbox
 /// (<see cref="AspectFitDecorator"/>);②随窗口缩放等比缩放(同一装饰器的布局);③失焦即释放全部按下态并暂停注入
 /// (<see cref="SessionInputGate"/>)。审批等待期间沿用 M2「等待对方批准」文案,不设任何超时(R16)。
+/// <para>断线自动重连(M3A-T15):会话非正常结束(传输类)后由 <see cref="ReconnectSupervisor"/> 自动重拨
+/// (退避 2s/5s/10s 共 3 次),成功即新建 <see cref="ViewerSession"/> 重挂桥;三败落诚实失败态并亮「重连」
+/// (手动单次重拨);对端正忙 / 用户断开 / 对端正常关停 / 审批拒绝不自动重连。</para>
 /// <para>查看端的事件在泵线程上引发,一律切回界面线程;状态条按固定节拍读数(不逐帧刷新)。</para>
 /// </summary>
 public partial class MainWindow : Window
@@ -42,6 +46,18 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _statusTimer;
 
     private ViewerSession? _session;
+
+    /// <summary>当前会话的目录条目(重连按其指纹回目录重查;候选重算——T9 契约)。</summary>
+    private DeviceEntry? _activeEntry;
+
+    /// <summary>最近一次重拨实际采用的目录条目(重连成功后据此刷新会话视图标题)。</summary>
+    private DeviceEntry? _redialEntry;
+
+    /// <summary>断线自动重连监理(T15):随会话装配,会话非正常结束后自动重拨。null = 无会话期。</summary>
+    private ReconnectSupervisor? _reconnect;
+
+    /// <summary>known-hosts(T8):列表连接与断线重连共用同一信任文件(T11 装配上移至此,重连直取)。</summary>
+    private KnownHostsStore? _knownHosts;
 
     private string? _localFingerprint;
 
@@ -76,20 +92,20 @@ public partial class MainWindow : Window
 
     private DeviceListViewModel BuildViewModel()
     {
-        KnownHostsStore? knownHosts = null;
         try
         {
-            knownHosts = new KnownHostsStore(KnownHostsStore.DefaultFilePath);
+            _knownHosts = new KnownHostsStore(KnownHostsStore.DefaultFilePath);
         }
         catch (KnownHostsStoreException exception)
         {
             // known-hosts 损坏 fail-closed(T8):禁连并把原因呈现在列表页,绝不当作无已知设备继续
             _context.Log.Error("已知设备文件损坏(fail-closed:设备连接已禁用)。", exception);
+            _knownHosts = null;
         }
 
         return new DeviceListViewModel(
             _context.DirectoryProvider,
-            knownHosts,
+            _knownHosts,
             () => ViewerIdentity.Load(),
             CreatePlanner,
             ConnectDialogs(),
@@ -144,17 +160,90 @@ public partial class MainWindow : Window
             return;
         }
 
+        AttachNewSession(entry, dial);
+    }
+
+    /// <summary>
+    /// 采用一次已确立的会话(一键连接 / 断线重连共用):新建 <see cref="ViewerSession"/>(一会话一对象:重连
+    /// 绝不复用旧实例)、重挂输入 / 事件桥、刷新路径与指纹对,并随会话装配重连监理(T15)。
+    /// </summary>
+    private void AttachNewSession(DeviceEntry entry, DialResult dial)
+    {
+        if (_closing)
+        {
+            _ = DisposeQuietlyAsync(dial.Client); // 重连确立前窗口已关:不留会话
+            return;
+        }
+
+        ReconnectButton.Visibility = Visibility.Collapsed;
         var session = new ViewerSession(_context.Log);
         session.SessionEnded += Session_SessionEnded;
         session.TrustPrompt += Session_TrustPrompt;
         session.FramePresented += Session_FramePresented;
         session.Adopt(dial);
         _session = session;
+        _activeEntry = entry;
+        AttachReconnectSupervisor(entry);
         _remoteFingerprint = dial.ActualFingerprint;
         RenderArea.Attach(session.Client?.Presenter);
         ShowSessionView(entry.Name);
         _context.SessionActiveChanged?.Invoke(true);
         SetState("已连接");
+    }
+
+    /// <summary>
+    /// 随会话装配重连监理(T15):重拨缝 = 目录按指纹(兜底同名异指纹,交钉扎规则表如实裁决)重查条目后
+    /// 走完整 <see cref="ConnectFlow"/>(候选重算、确认对话框照常);进展与结局经 Dispatcher 归队界面线程。
+    /// </summary>
+    private void AttachReconnectSupervisor(DeviceEntry entry)
+    {
+        _reconnect?.Cancel(); // 换会话:旧监理(若仍在循环)静默收场
+        var supervisor = new ReconnectSupervisor(
+            token => RedialAsync(entry.Fingerprint, entry.Name, token),
+            text => Dispatcher.BeginInvoke(() => SetState(text)),
+            _context.Log);
+        supervisor.Reconnected += dial => Dispatcher.BeginInvoke(() =>
+            AttachNewSession(_redialEntry ?? entry, dial));
+        supervisor.Stopped += (copy, canRetry) => Dispatcher.BeginInvoke(() =>
+        {
+            SetState(copy);
+            ReconnectButton.Visibility = canRetry ? Visibility.Visible : Visibility.Collapsed;
+        });
+        _reconnect = supervisor;
+    }
+
+    /// <summary>
+    /// 一次重拨(生产缝):目录重读(网卡变更后目录可能整体重建,快照即最新事实)→ 指纹精确取同一身份
+    /// (候选重算),不在目录时兜底同名异指纹条目(② 身份变化在拨号前如实阻断)→ 完整连接流程。
+    /// 设备已从目录消失、身份读取失败均按诚实分类收场,不自动重生成身份。
+    /// </summary>
+    private async Task<ConnectFlowResult> RedialAsync(string fingerprint, string deviceName, CancellationToken cancellationToken)
+    {
+        var entry = ReconnectSupervisor.ResolveEntry(
+            _context.DirectoryProvider()?.Snapshot() ?? [], fingerprint, deviceName);
+        if (entry is null)
+        {
+            return new ConnectFlowResult.Failed(
+                ConnectFailureKind.NoCandidates,
+                $"未能重连:设备已不在设备目录中(可能已离线或被移除;指纹 {fingerprint})。");
+        }
+
+        _redialEntry = entry;
+        NodeIdentity identity;
+        try
+        {
+            identity = ViewerIdentity.Load();
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            _context.Log.Error("读取查看端身份失败(fail-closed:不自动重生成)。", exception);
+            return new ConnectFlowResult.Failed(
+                ConnectFailureKind.InternalError,
+                $"连接失败:读取查看端身份失败(fail-closed:不自动重生成):{exception.Message}");
+        }
+
+        var flow = new ConnectFlow(CreatePlanner(), _knownHosts, ConnectDialogs(), _context.Log);
+        return await flow.ConnectAsync(entry, identity, cancellationToken).ConfigureAwait(false);
     }
 
     // ---------------------------------------------------------------- 导航(可见性从唯一状态推导)
@@ -189,7 +278,20 @@ public partial class MainWindow : Window
 
     // ---------------------------------------------------------------- 连接 / 断开(M2 语义)
 
-    private async void Back_Click(object sender, RoutedEventArgs e) => await DisconnectAsync();
+    private async void Back_Click(object sender, RoutedEventArgs e)
+    {
+        _reconnect?.Cancel(); // 在途自动 / 手动重连一并收场(静默),再走断开导航
+        await DisconnectAsync();
+    }
+
+    /// <summary>「重连」(T15,自动重连三败后的诚实失败态):手动单次重拨全流程;在途时监理自行拒绝重复点击。</summary>
+    private async void Reconnect_Click(object sender, RoutedEventArgs e)
+    {
+        if (_reconnect is not null)
+        {
+            await _reconnect.RetryOnceAsync();
+        }
+    }
 
     private async Task DisconnectAsync()
     {
@@ -211,6 +313,7 @@ public partial class MainWindow : Window
         _statusTimer.Stop(); // 状态节拍随窗收场(Tick 捕获 this:不停则窗口滞留)
         _closing = true; // 连接还在进行时关窗:连上之后不留会话
         _list.CancelConnect();
+        _reconnect?.Cancel(); // 在途自动 / 手动重连收场(监理会把取消后的孤儿客户端就地释放,不留泄漏)
         if (_session is null)
         {
             base.OnClosing(e);
@@ -232,7 +335,6 @@ public partial class MainWindow : Window
         var ended = _session;
         _session = null;
         RenderArea.Detach();
-        SetState(SessionEndCopy.Describe(e.Reason, e.Origin)); // R16(b):审批拒绝 / 超时按会话域失败如实点名
         _context.SessionActiveChanged?.Invoke(false);
         if (ended is not null)
         {
@@ -240,7 +342,32 @@ public partial class MainWindow : Window
         }
 
         _inputGate.Reset(); // 远端结束会话:释放记账的按下态(如失焦瞬间会话被拒),不留进下一次
-        // 留在会话视图如实展示结束原因;「断开并返回」仍可用(无会话时只导航,不再断开)
+        if (ended is not null)
+        {
+            // 会话在场时结束:按裁决分流——传输类自动重连(状态条改由监理驱动,三败再落诚实失败态),
+            // 其余如实呈现不自动重连(R16:不打扰对方)
+            switch (ReconnectSupervisor.ClassifySessionEnd(e))
+            {
+                case ReconnectVerdict.Redial when _reconnect is not null && !_closing:
+                    _reconnect.Start();
+                    break;
+                case ReconnectVerdict.Stop stop:
+                    SetState(stop.Copy);
+                    ReconnectButton.Visibility = Visibility.Collapsed;
+                    break;
+                default:
+                    SetState(SessionEndCopy.Describe(e.Reason, e.Origin)); // R16(b):审批拒绝 / 超时按会话域失败如实点名
+                    break;
+            }
+        }
+        else
+        {
+            // 迟到的结束事件(用户已断开收场,或在途重连刚被取消):只呈现既有文案,绝不发起重连
+            // (否则排队中的传输类结束事件会在列表页背后偷起重连,成功后还会把用户拽回会话视图)
+            SetState(SessionEndCopy.Describe(e.Reason, e.Origin));
+        }
+
+        // 重连在途时留在会话视图;「断开并返回」仍可用(无会话时只导航,同时取消在途重连)
     }
 
     private void Session_TrustPrompt(object? sender, TrustPromptEventArgs e) =>
