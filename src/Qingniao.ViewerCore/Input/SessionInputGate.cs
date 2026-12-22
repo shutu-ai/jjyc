@@ -115,4 +115,18 @@ public sealed class SessionInputGate
             _suspended = false;
         }
     }
+
+    /// <summary>
+    /// 会话收场:清空按下态记账并退出暂停。会话结束即远端输入域已关闭,失焦窗口的记账若不清,
+    /// 会把「会话结束那一刻仍按着」的键泄漏进下一次会话;Reset 由窗口在会话释放<b>之后</b>调用。
+    /// </summary>
+    public void Reset()
+    {
+        lock (_gate)
+        {
+            _pressedKeys.Clear();
+            _pressedButtons.Clear();
+            _suspended = false;
+        }
+    }
 }

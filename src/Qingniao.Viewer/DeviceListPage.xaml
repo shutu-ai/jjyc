@@ -26,6 +26,7 @@
         </Border>
 
         <ListView x:Name="DeviceList" Margin="0,0,0,8"
+                  ItemsSource="{Binding Rows}"
                   MouseDoubleClick="DeviceList_MouseDoubleClick"
                   SelectionMode="Single">
             <ListView.View>

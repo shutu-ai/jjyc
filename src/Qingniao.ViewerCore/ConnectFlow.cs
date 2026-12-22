@@ -10,16 +10,19 @@ namespace Qingniao.ViewerCore;
 /// 连接流程对话框出口(M3A-T11):GUI 以异步委托注入三种确认(实现里弹窗,流程内<b>绝不</b>在握手校验回调里阻塞——
 /// 校验回调只做纯规则表裁决,确认交互一律发生在握手失败之后)。全部返回 true = 确认,false = 拒绝(中止,不落盘)。
 /// </summary>
-/// <param name="ConfirmFirstConnectAsync">③ 首连:确认对端身份(设备名 + 完整指纹核对)后方可 <c>Record</c>。</param>
-/// <param name="ConfirmRenameAsync">④ 同指纹换名:确认后 <c>Rename</c> 自旧名迁起。</param>
-/// <param name="ConfirmIdentityChangedAsync">② 身份变化:确认这是同一台设备(重装 / 换密钥)后方可 Record 覆盖重信。</param>
+/// <param name="ConfirmFirstConnectAsync">③ 首连:确认对端身份(设备名 + 完整指纹核对)后方可 <c>Record</c>。指纹恒为握手实测。</param>
+/// <param name="ConfirmRenameAsync">④ 同指纹换名:确认后 <c>Rename</c> 自旧名迁起。指纹恒为握手实测。</param>
+/// <param name="ConfirmIdentityChangedAsync">② 身份变化:确认这是同一台设备(重装 / 换密钥)后方可 Record 覆盖重信。
+/// <paramref name="fingerprint"/> 可能是握手实测(连接已发生,<paramref name="isMeasured"/>=true)或仅为目录声称
+/// (拨号前阻断,<paramref name="isMeasured"/>=false)——GUI 须按 <paramref name="isMeasured"/> 如实措辞:
+/// 声称指纹未经认证(T8 威胁模型),不得以「实测」之名邀用户放松。</param>
 public sealed record ConnectFlowDialogs
 {
     public required Func<string, string, Task<bool>> ConfirmFirstConnectAsync { get; init; }
 
     public required Func<string, string, string, Task<bool>> ConfirmRenameAsync { get; init; }
 
-    public required Func<string, string, string, Task<bool>> ConfirmIdentityChangedAsync { get; init; }
+    public required Func<string, string, string, bool, Task<bool>> ConfirmIdentityChangedAsync { get; init; }
 }
 
 /// <summary>连接流程的结局:成功即 <see cref="Reached"/>(携带规划器交付的已确立会话);失败按诚实分类携带人读文案。</summary>
@@ -112,6 +115,11 @@ public sealed class ConnectFlow
                 KnownHostsPinningOutcome.RejectIdentityChanged =>
                     await RetrustAsync(device, identity, claimed, cancellationToken).ConfigureAwait(false),
 
+                // ① 声称与实测不符:预裁决以声称指纹对自身裁决,恒不触发;若触发即本端状态异常,显式硬失败不拨号
+                KnownHostsPinningOutcome.RejectClaimMismatch => Failed(
+                    ConnectFailureKind.VerifyFailed,
+                    $"未能连接 {device.Name}:目录声称指纹与钉扎裁决不一致,已拒绝连接(请勿信任,谨防冒充)。"),
+
                 // ③ 首连 / ④ 换名:需要握手实测指纹才能定夺,校验回调模式拨号,VerifyFailed 处确认
                 _ =>
                     await DialAsync(device, identity, VerifierCallback(device), firstConnection: true, cancellationToken).ConfigureAwait(false),
@@ -198,7 +206,7 @@ public sealed class ConnectFlow
 
                 case KnownHostsPinningOutcome.RejectIdentityChanged:
                     // 实测 ≠ 名下钉扎:对话框期间外部改写了钉扎,或预裁决后被并发变更——同样给显式重信出口
-                    if (!await _dialogs.ConfirmIdentityChangedAsync(device.Name, lookup.PinnedFingerprint!, measured).ConfigureAwait(false))
+                    if (!await _dialogs.ConfirmIdentityChangedAsync(device.Name, lookup.PinnedFingerprint!, measured, true).ConfigureAwait(false))
                     {
                         return Aborted("已取消:未建立连接,原信任记录保持不变。");
                     }
@@ -235,7 +243,9 @@ public sealed class ConnectFlow
             $"连接中止:{device.Name} 的身份确认后仍未能确立(重试 {MaxConfirmRounds} 轮),已停止。");
     }
 
-    /// <summary>② 显式重新信任(拨号前阻断路径):确认后 Record 覆盖钉扎,再以精确钉扎直连。</summary>
+    /// <summary>② 显式重新信任(拨号前阻断路径):确认后 Record 覆盖钉扎,再以精确钉扎直连。
+    /// 此时尚无握手,第二枚指纹是<b>目录声称</b>(未经认证)——对话框按 isMeasured=false 如实措辞,
+    /// 连接时拨号缝的精确钉扎会再对实测指纹逐字核验(不一致即硬失败)。</summary>
     private async Task<ConnectFlowResult> RetrustAsync(
         DeviceEntry device,
         NodeIdentity identity,
@@ -244,7 +254,7 @@ public sealed class ConnectFlow
     {
         var pinned = _knownHosts!.Lookup(device.Name, claimedFingerprint).PinnedFingerprint
             ?? throw new InvalidOperationException("规则表裁决 RejectIdentityChanged 却缺少名下钉扎(规则表契约违背)。");
-        if (!await _dialogs.ConfirmIdentityChangedAsync(device.Name, pinned, claimedFingerprint).ConfigureAwait(false))
+        if (!await _dialogs.ConfirmIdentityChangedAsync(device.Name, pinned, claimedFingerprint, false).ConfigureAwait(false))
         {
             return Aborted($"已取消:未连接 {device.Name},原信任记录保持不变。");
         }

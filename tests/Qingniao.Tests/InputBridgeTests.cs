@@ -298,6 +298,23 @@ public class InputBridgeTests
     }
 
     [Fact]
+    public void Gate_ResetAfterSessionEnd_ClearsLedgerAndSuspension()
+    {
+        var gate = new SessionInputGate();
+        gate.Observe(new KeyScan(0x1E, up: false));
+        gate.Observe(new MouseButton(MouseButton.Left, down: true));
+        gate.Suspend();
+        Assert.True(gate.IsSuspended); // 失焦:释放已完成(Suspend 即清账),暂停注入
+
+        gate.Reset(); // 会话收场(窗口在 DisposeAsync 之后调用):暂停态一并解除,不带入下一次会话
+
+        Assert.Equal(0, gate.PressedCount);
+        Assert.False(gate.IsSuspended);
+        var key = new KeyScan(0x2A, up: false);
+        Assert.Same(key, gate.Observe(key).Single()); // 下一次会话直接可用
+    }
+
+    [Fact]
     public void Gate_RejectsNullEvent()
     {
         var gate = new SessionInputGate();

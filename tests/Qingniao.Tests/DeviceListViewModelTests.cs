@@ -3,8 +3,10 @@
 // 显式重新信任、同指纹换名迁移、诚实失败分类(不可达/超时/身份校验失败/被拒)。全部经注入假件驱动,不碰 WPF / 网络;
 // 目录事件经注入的 marshal 委托转发(测试为「排队 + 手动冲刷」),借以断言事件不被就地消费(目录锁内回调的契约)。
 using System.Net;
+using System.Net.Quic;
 using System.Net.Sockets;
 using System.Runtime.Versioning;
+using System.Threading;
 using Qingniao.Core.Crypto;
 using Qingniao.Core.Identity;
 using Qingniao.Core.Input;
@@ -142,6 +144,12 @@ public sealed class DeviceListViewModelTests : IAsyncDisposable
         harness.Discovery.Fire(OverlayPeer(FingerprintA, DeviceName));
         harness.Flush();
         var (client, _) = await ConnectedClientAsync();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Dialer.Enqueue(async (_, _) =>
+        {
+            await release.Task; // 拨号挂起在途:Connecting 相位确定可观察(不与线程池时序竞速)
+            return client;
+        });
         var statuses = new List<string>();
         harness.ViewModel.PropertyChanged += (_, e) =>
         {
@@ -152,14 +160,9 @@ public sealed class DeviceListViewModelTests : IAsyncDisposable
         };
 
         var row = harness.ViewModel.Rows.Single(entry => entry.Name == DeviceName);
-        harness.Dialer.Enqueue(async (_, _) =>
-        {
-            await Task.Yield(); // 拨号异步让出:让 Connecting 相位可被观察到
-            return client;
-        });
-
         var connecting = harness.ViewModel.ConnectAsync(row);
         Assert.Equal(DeviceListPhase.Connecting, harness.ViewModel.Phase); // 拨号在途:Connecting
+        release.SetResult();
         await connecting;
 
         Assert.Equal(DeviceListPhase.Active, harness.ViewModel.Phase);
@@ -170,27 +173,47 @@ public sealed class DeviceListViewModelTests : IAsyncDisposable
     [Fact]
     public async Task Connect_UnreachableAttempts_HonestCopyPerClassification()
     {
-        // 不可达(连接被拒):LAN 直连 SocketException
+        // 主动拒绝:生产形态——拨号缝重试耗尽后把最后一击(端口未开的 ConnectionRefused)包进 TimeoutException;
+        // 解包裁决为「拒绝 / 不可达」,不得谎报成「超时」(否则最常见的真实失败失真)
         var refused = NewHarness();
         refused.Store.Record(DeviceName, FingerprintA);
         refused.Discovery.Fire(Peer(FingerprintA, DeviceName, "192.168.1.10"));
         refused.Flush();
-        refused.Dialer.EnqueueFails(new SocketException((int)SocketError.ConnectionRefused));
+        refused.Dialer.EnqueueFails(WrappedByAttemptTimeout(new SocketException((int)SocketError.ConnectionRefused)));
         await refused.ViewModel.ConnectAsync(refused.ViewModel.Rows[0]);
         Assert.Equal(DeviceListPhase.Failed, refused.ViewModel.Phase);
-        Assert.Contains("不可达", refused.ViewModel.StatusText, StringComparison.Ordinal);
+        Assert.Contains("拒绝", refused.ViewModel.StatusText, StringComparison.Ordinal);
 
-        // 超时:拨号缝按契约抛 TimeoutException(内层 SocketException)——超时与不可达须区分
+        // 防御性:若某候选以原始 SocketException 冒头(重试语义之外),同样归「拒绝 / 不可达」
+        var rawRefused = NewHarness();
+        rawRefused.Store.Record(DeviceName, FingerprintA);
+        rawRefused.Discovery.Fire(Peer(FingerprintA, DeviceName, "192.168.1.10"));
+        rawRefused.Flush();
+        rawRefused.Dialer.EnqueueFails(new SocketException((int)SocketError.ConnectionReset));
+        await rawRefused.ViewModel.ConnectAsync(rawRefused.ViewModel.Rows[0]);
+        Assert.Contains("拒绝", rawRefused.ViewModel.StatusText, StringComparison.Ordinal);
+
+        // 超时:真正无响应——内层是 SocketError.TimedOut 的包超时
         var timedOut = NewHarness();
         timedOut.Store.Record(DeviceName, FingerprintA);
         timedOut.Discovery.Fire(Peer(FingerprintA, DeviceName, "192.168.1.10"));
         timedOut.Flush();
-        timedOut.Dialer.EnqueueFails(new TimeoutException("connect timeout", new SocketException((int)SocketError.TimedOut)));
+        timedOut.Dialer.EnqueueFails(WrappedByAttemptTimeout(new SocketException((int)SocketError.TimedOut)));
         await timedOut.ViewModel.ConnectAsync(timedOut.ViewModel.Rows[0]);
         Assert.Equal(DeviceListPhase.Failed, timedOut.ViewModel.Phase);
         Assert.Contains("超时", timedOut.ViewModel.StatusText, StringComparison.Ordinal);
+        Assert.DoesNotContain("拒绝", timedOut.ViewModel.StatusText, StringComparison.Ordinal);
 
-        // 被拒:本机身份被对端拒绝(Denied 退避同口径,R16c)
+        // 超时(QUIC 形):内层 QuicException(ConnectionTimeout)
+        var quicTimedOut = NewHarness();
+        quicTimedOut.Store.Record(DeviceName, FingerprintA);
+        quicTimedOut.Discovery.Fire(Peer(FingerprintA, DeviceName, "192.168.1.10"));
+        quicTimedOut.Flush();
+        quicTimedOut.Dialer.EnqueueFails(WrappedByAttemptTimeout(new QuicException(QuicError.ConnectionTimeout, null, "QUIC 连接超时")));
+        await quicTimedOut.ViewModel.ConnectAsync(quicTimedOut.ViewModel.Rows[0]);
+        Assert.Contains("超时", quicTimedOut.ViewModel.StatusText, StringComparison.Ordinal);
+
+        // 被拒:本机身份被对端拒绝(安全失败原样上抛,不包装,R16c)
         var rejected = NewHarness();
         rejected.Store.Record(DeviceName, FingerprintA);
         rejected.Discovery.Fire(Peer(FingerprintA, DeviceName, "192.168.1.10"));
@@ -201,6 +224,10 @@ public sealed class DeviceListViewModelTests : IAsyncDisposable
         Assert.Contains("拒", rejected.ViewModel.StatusText, StringComparison.Ordinal);
     }
 
+    /// <summary>按生产拨号缝的真实形态包装:候选内可重试失败重试耗尽后,最后一击装在 TimeoutException 里交出(ViewConnection 契约)。</summary>
+    private static Exception WrappedByAttemptTimeout(Exception lastStrike) =>
+        new TimeoutException($"连接在时限内未成功(最后一次:{lastStrike.GetType().Name})。", lastStrike);
+
     [Fact]
     public async Task Connect_MixedAttempts_TheCopyMentionsWhatWasTried()
     {
@@ -210,14 +237,14 @@ public sealed class DeviceListViewModelTests : IAsyncDisposable
         harness.Discovery.Fire(OverlayPeer(FingerprintA, DeviceName));
         harness.Flush();
         harness.Dialer.EnqueueFails(
-            new SocketException((int)SocketError.ConnectionRefused),
-            new TimeoutException("connect timeout", new SocketException((int)SocketError.TimedOut)));
+            WrappedByAttemptTimeout(new SocketException((int)SocketError.ConnectionRefused)),
+            WrappedByAttemptTimeout(new SocketException((int)SocketError.TimedOut)));
 
         await harness.ViewModel.ConnectAsync(harness.ViewModel.Rows[0]);
 
         Assert.Equal(DeviceListPhase.Failed, harness.ViewModel.Phase);
         Assert.Contains("超时", harness.ViewModel.StatusText, StringComparison.Ordinal);
-        Assert.Contains("不可达", harness.ViewModel.StatusText, StringComparison.Ordinal);
+        Assert.Contains("拒绝", harness.ViewModel.StatusText, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -312,7 +339,7 @@ public sealed class DeviceListViewModelTests : IAsyncDisposable
         var call = Assert.Single(harness.Dialer.Calls);
         Assert.Null(call.Initiator.VerifyFingerprint);
         Assert.Equal(FingerprintA, call.Initiator.ExpectedFingerprint);
-        Assert.Equal((DeviceName, FingerprintB, FingerprintA), Assert.Single(harness.Dialogs.IdentityChangedAsks));
+        Assert.Equal((DeviceName, FingerprintB, FingerprintA, false), Assert.Single(harness.Dialogs.IdentityChangedAsks));
         Assert.True(harness.Store.TryGet(DeviceName, out var rePinned));
         Assert.Equal(FingerprintA, rePinned); // 显式重新信任 = Record 覆盖
         Assert.Equal(DeviceListPhase.Active, harness.ViewModel.Phase);
@@ -333,6 +360,39 @@ public sealed class DeviceListViewModelTests : IAsyncDisposable
         Assert.True(harness.Store.TryGet(DeviceName, out var pinned));
         Assert.Equal(FingerprintB, pinned); // 拒绝重新信任:原钉扎原样保留
         Assert.Empty(harness.Dialer.Calls);
+    }
+
+    [Fact]
+    public async Task FingerprintChanged_AtHandshake_RetrustDialogSaysTheFingerprintWasMeasured()
+    {
+        // 流程期间钉扎被外部改写:预裁决未拦(该名当时无记录),握手实测才撞上「名下已钉别的指纹」;
+        // 此时的对话框见到的是握手实测指纹(isMeasured=true),措辞须区别于拨号前阻断的「未经核实声称」
+        var harness = NewHarness();
+        harness.Discovery.Fire(Peer(FingerprintA, DeviceName, "192.168.1.10"));
+        harness.Flush();
+        var (client, _) = await ConnectedClientAsync();
+        harness.Dialer.Enqueue((initiator, _) =>
+        {
+            harness.Store.Record(DeviceName, FingerprintSpoofed); // 模拟流程期间外部改写钉扎
+            var verify = initiator.VerifyFingerprint
+                ?? throw new InvalidOperationException("测试步骤要求校验回调模式,拨号缝却收到精确钉扎。");
+            if (!verify(FingerprintA))
+            {
+                throw new NoiseFingerprintMismatchException(
+                    $"对端实测指纹 {FingerprintA} 未通过发起方校验(免预置指纹模式),拒绝握手并关闭连接。", FingerprintA);
+            }
+
+            return Task.FromResult(client);
+        });
+        harness.EnqueueVerifiedDial(FingerprintA); // 重信后重连:Trusted 放行
+        harness.Dialogs.IdentityChangedAnswer = true;
+
+        await harness.ViewModel.ConnectAsync(harness.ViewModel.Rows[0]);
+
+        Assert.Equal((DeviceName, FingerprintSpoofed, FingerprintA, true), Assert.Single(harness.Dialogs.IdentityChangedAsks));
+        Assert.True(harness.Store.TryGet(DeviceName, out var rePinned));
+        Assert.Equal(FingerprintA, rePinned);
+        Assert.Equal(DeviceListPhase.Active, harness.ViewModel.Phase);
     }
 
     // ---------------------------------------------------------------- 同指纹换名(④)
@@ -447,6 +507,54 @@ public sealed class DeviceListViewModelTests : IAsyncDisposable
         Assert.Throws<ArgumentNullException>(() => again.Adopt(null!));
         Assert.Throws<InvalidOperationException>(() => session.Adopt(
             new DialResult(LanV4, ConnectPathKind.LanV4, FingerprintA, TimeSpan.Zero, UnconnectedClient()))); // 一会话一对象
+    }
+
+    // ---------------------------------------------------------------- 宿主导航(可见性从唯一状态推导,airspace 防回归)
+
+    [Fact]
+    public void HostNavigator_TogglesPages_RaisingChangedExactlyOnRealTransitions()
+    {
+        var changes = new List<HostPage>();
+        var navigator = new HostNavigator();
+        navigator.PageChanged += changes.Add;
+        Assert.Equal(HostPage.DeviceList, navigator.Current); // 初始:列表页
+
+        navigator.ShowListPage(); // 幂等:已在列表态,不发事件
+        navigator.ShowSessionView();
+        navigator.ShowSessionView(); // 幂等:已在会话态
+        navigator.ShowListPage();
+
+        // 恰在真实切换时发事件;窗口据此推导两页可见性(离开会话态 → SessionView.Hidden,HwndHost 收起子窗口)
+        Assert.Equal([HostPage.SessionView, HostPage.DeviceList], changes);
+        Assert.Equal(HostPage.DeviceList, navigator.Current);
+    }
+
+    // ---------------------------------------------------------------- 列表绑定防回归(ItemsSource)
+
+    [Fact]
+    public void DeviceListPage_ListIsBoundToViewModelRows_BindingCannotSilentlyRegress()
+    {
+        // 无窗构造列表页(专用 STA 线程,不显示任何窗口),直接检视 ListView 的 ItemsSource 绑定:
+        // 列表整页不可用的回归(Critical:漏绑 Rows)在编译期与运行期都不可见,必须显式守住
+        var binding = OnSta(() =>
+        {
+            var page = new DeviceListPage();
+            return System.Windows.Data.BindingOperations.GetBinding(page.DeviceList, System.Windows.Controls.ListView.ItemsSourceProperty);
+        });
+
+        Assert.NotNull(binding);
+        Assert.Equal(nameof(DeviceListViewModel.Rows), binding.Path.Path);
+    }
+
+    /// <summary>专用 STA 线程上执行(创建 WPF 依赖对象需要);不进消息循环、不显示窗口。</summary>
+    private static T OnSta<T>(Func<T> action)
+    {
+        var result = default(T);
+        var thread = new Thread(() => result = action());
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        Assert.True(thread.Join(TimeSpan.FromSeconds(15)), "STA 线程超时(列表页构造不应挂起)。");
+        return result!;
     }
 
     // ---------------------------------------------------------------- 等比适配(会话视图 letterbox)
@@ -661,7 +769,7 @@ public sealed class DeviceListViewModelTests : IAsyncDisposable
 
         public List<(string OldName, string NewName, string Fingerprint)> RenameAsks { get; } = [];
 
-        public List<(string Name, string Pinned, string Measured)> IdentityChangedAsks { get; } = [];
+        public List<(string Name, string Pinned, string Fingerprint, bool IsMeasured)> IdentityChangedAsks { get; } = [];
 
         public ConnectFlowDialogs ToDialogs() => new()
         {
@@ -675,9 +783,9 @@ public sealed class DeviceListViewModelTests : IAsyncDisposable
                 RenameAsks.Add((oldName, newName, fingerprint));
                 return Task.FromResult(RenameAnswer);
             },
-            ConfirmIdentityChangedAsync = (name, pinned, measured) =>
+            ConfirmIdentityChangedAsync = (name, pinned, fingerprint, isMeasured) =>
             {
-                IdentityChangedAsks.Add((name, pinned, measured));
+                IdentityChangedAsks.Add((name, pinned, fingerprint, isMeasured));
                 return Task.FromResult(IdentityChangedAnswer);
             },
         };

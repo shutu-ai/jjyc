@@ -1,4 +1,6 @@
 using System.Net;
+using System.Net.Quic;
+using System.Net.Sockets;
 using System.Runtime.Versioning;
 
 namespace Qingniao.ViewerCore;
@@ -97,12 +99,17 @@ public static class SessionEndCopy
     }
 }
 
-/// <summary>逐候选失败原因 → 诚实分类(T11):原始异常不吞不换,只做归类。</summary>
+/// <summary>逐候选失败原因 → 诚实分类(T11):原始异常不吞不换,只做归类。
+/// <b>生产形态必须解包</b>:拨号缝(<see cref="ViewConnection"/>)对可重试失败(原始 SocketException /
+/// QuicException)持续重试,候选耗尽时把最后一次异常装在 <see cref="TimeoutException"/> 里交出——
+/// 故「主动拒绝(端口未开)」在生产里也是 TimeoutException(内层 SocketException(ConnectionRefused)),
+/// 只看外层会把最常见的真实失败谎报成「超时」。</summary>
+[SupportedOSPlatform("windows")]
 public static class ConnectFailure
 {
     /// <summary>把 <see cref="PlanOutcome.Unreachable"/> 的逐候选结果归类为人读文案。
-    /// 超时形态 = <see cref="TimeoutException"/>(单次尝试超时,内层为 SocketException)或预算耗尽的取消;
-    /// 其余 SocketException = 不可达 / 端口未开放。</summary>
+    /// 解包后按内层裁决:拒绝 / 网络不可达 / 重置 → 不可达;超时(纯 TimeoutException /
+    /// SocketError.TimedOut / QuicError.ConnectionTimeout)/ 预算取消 → 超时。</summary>
     public static (ConnectFailureKind Kind, string Message) DescribeUnreachable(
         string deviceName, IReadOnlyList<CandidateAttempt> attempts)
     {
@@ -119,12 +126,30 @@ public static class ConnectFailure
         var refused = attempts.Count - timedOut;
         var kind = timedOut == 0 ? ConnectFailureKind.Unreachable : ConnectFailureKind.TimedOut;
         var message = timedOut == 0
-            ? $"未能连接 {deviceName}:网络不可达或对方端口未开放(已尝试 {attempts.Count} 条路径)。"
+            ? $"未能连接 {deviceName}:连接被拒绝或网络不可达(对方可能不在线、端口未开放),已尝试 {attempts.Count} 条路径。"
             : refused == 0
                 ? $"未能连接 {deviceName}:连接超时,设备无响应(已尝试 {attempts.Count} 条路径)。"
-                : $"未能连接 {deviceName}:已尝试 {attempts.Count} 条路径,{timedOut} 条超时、{refused} 条不可达。";
+                : $"未能连接 {deviceName}:已尝试 {attempts.Count} 条路径,{timedOut} 条超时、{refused} 条拒绝 / 不可达。";
         return (kind, message);
     }
 
-    private static bool IsTimeout(Exception error) => error is TimeoutException or OperationCanceledException;
+    /// <summary>单条失败是否超时类:解包 <see cref="TimeoutException"/> 的内层裁决(生产:预算到点包最后一击);
+    /// SocketException 看错误码(TimedOut = 超时,ConnectionRefused / 网络不可达 / 重置 = 拒绝 / 不可达);
+    /// QuicException 看 QuicError(ConnectionTimeout = 超时);预算取消一律超时类。</summary>
+    private static bool IsTimeout(Exception error)
+    {
+        switch (error)
+        {
+            case OperationCanceledException:
+                return true; // 总预算耗尽:规划器按预算如实收场
+            case TimeoutException timeout:
+                return timeout.InnerException is null || IsTimeout(timeout.InnerException);
+            case SocketException socket:
+                return socket.SocketErrorCode == SocketError.TimedOut;
+            case QuicException quic:
+                return quic.QuicError == QuicError.ConnectionTimeout;
+            default:
+                return false; // 其余(拒绝 / 网络不可达 / 重置 / 协议失败):不可达类
+        }
+    }
 }

@@ -37,6 +37,8 @@ public partial class MainWindow : Window
 
     private readonly SessionInputGate _inputGate = new();
 
+    private readonly HostNavigator _navigator = new();
+
     private readonly DispatcherTimer _statusTimer;
 
     private ViewerSession? _session;
@@ -60,6 +62,8 @@ public partial class MainWindow : Window
         ListPage.ViewModel = _list;
         _list.SessionReady += List_SessionReady;
         RenderArea.Input += RenderArea_Input;
+        _navigator.PageChanged += ApplyPage;
+        ApplyPage(_navigator.Current); // 初始即按状态推导两页可见性(会话视图 Hidden:布局照跑、HWND 已建而不可见)
         Activated += (_, _) => _inputGate.Resume(); // 重新聚焦:恢复注入(失焦时按下态已全部释放)
         Deactivated += (_, _) => SuspendInput();
         _statusTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher) { Interval = StatusInterval };
@@ -116,11 +120,15 @@ public partial class MainWindow : Window
             "设备改名",
             $"指纹 {fingerprint} 的设备\n原名「{oldName}」,现通告为「{newName}」。\n\n"
             + $"更新信任记录(「{oldName}」迁移为「{newName}」)并连接?"),
-        ConfirmIdentityChangedAsync = (name, pinned, measured) => ConfirmAsync(
+        ConfirmIdentityChangedAsync = (name, pinned, fingerprint, isMeasured) => ConfirmAsync(
             "设备身份变化",
-            $"「{name}」此前信任的指纹:{pinned}\n本次实测指纹:{measured}\n\n"
-            + "这不是同一个设备身份。仅当你确认这是同一台设备重装系统或更换密钥后,才应重新信任;\n"
-            + "否则请勿信任(可能是伪造通告或中间人)。重新信任并连接?"),
+            isMeasured
+                ? $"「{name}」此前信任的指纹:{pinned}\n本次实测指纹:{fingerprint}\n\n"
+                    + "这不是同一个设备身份。仅当你确认这是同一台设备重装系统或更换密钥后,才应重新信任;\n"
+                    + "否则请勿信任(可能是伪造通告或中间人)。重新信任并连接?"
+                : $"「{name}」此前信任的指纹:{pinned}\n本次通告指纹:{fingerprint}(未经握手核实,连接时再校验)\n\n"
+                    + "这不是同一个设备身份,且上面的指纹来自未经认证的网络通告。仅当你确认这是同一台设备\n"
+                    + "重装系统或更换密钥后才应重新信任;否则请勿信任。重新信任并连接?"),
     };
 
     private Task<bool> ConfirmAsync(string title, string message) => Task.FromResult(
@@ -149,11 +157,22 @@ public partial class MainWindow : Window
         SetState("已连接");
     }
 
-    // ---------------------------------------------------------------- 导航
+    // ---------------------------------------------------------------- 导航(可见性从唯一状态推导)
+
+    /// <summary>
+    /// 按导航状态推导两页可见性(<b>唯一</b>改可见性的地方)。会话视图离开会话态即 Hidden:Win32 子窗口
+    /// (airspace 之上)随 HwndHost 的 IsVisible 收起,列表页不被黑色渲染窗压死;Hidden 保布局,
+    /// 渲染区保持已建已排,拨号缝在列表页之下仍拿得到有效句柄。
+    /// </summary>
+    private void ApplyPage(HostPage page)
+    {
+        ListPage.Visibility = page == HostPage.DeviceList ? Visibility.Visible : Visibility.Collapsed;
+        SessionView.Visibility = page == HostPage.SessionView ? Visibility.Visible : Visibility.Hidden;
+    }
 
     private void ShowSessionView(string deviceName)
     {
-        ListPage.Visibility = Visibility.Collapsed;
+        _navigator.ShowSessionView();
         SessionTitle.Text = deviceName;
         PathText.Text = "路径:" + (_session?.PathDisplay is { Length: > 0 } path ? path : "—");
         BackButton.IsEnabled = true;
@@ -161,7 +180,7 @@ public partial class MainWindow : Window
 
     private void ShowListPage()
     {
-        ListPage.Visibility = Visibility.Visible;
+        _navigator.ShowListPage();
         BackButton.IsEnabled = false;
         SetState("未连接");
         _list.NotifySessionEnded();
@@ -177,13 +196,13 @@ public partial class MainWindow : Window
         var session = _session;
         _session = null;
         RenderArea.Detach(); // 呈现器随 ViewClient 释放:先摘掉,不再碰它
-        _inputGate.Resume(); // 回到列表页:清掉暂停态(下次会话全新开始)
         if (session is not null)
         {
-            await session.DisposeAsync(); // 查看端释放(被控端随即察觉断开并回到 Idle)
+            await session.DisposeAsync(); // 查看端释放(被控端随即察觉断开并回到 Idle);输入闸收场在其后,不漏进垂死的会话
             _context.SessionActiveChanged?.Invoke(false);
         }
 
+        _inputGate.Reset(); // 会话收场:按下态记账清零(不带入下一次)、暂停态一并解除
         ShowListPage();
     }
 
@@ -220,6 +239,7 @@ public partial class MainWindow : Window
             await ended.DisposeAsync();
         }
 
+        _inputGate.Reset(); // 远端结束会话:释放记账的按下态(如失焦瞬间会话被拒),不留进下一次
         // 留在会话视图如实展示结束原因;「断开并返回」仍可用(无会话时只导航,不再断开)
     }
 

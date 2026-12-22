@@ -5,12 +5,14 @@
         Title="jjyc 主控端" Width="1100" Height="740" MinWidth="640" MinHeight="480"
         WindowStartupLocation="CenterScreen">
     <!-- M3A-T11 的宿主导航:设备列表页(一键连接)↔ 会话视图(M2 沿用:渲染区 / 状态条 / 键鼠捕获)。
-         两页都常驻(列表页覆盖在上):渲染区的 HwndHost 须持续已建已排(拨号缝在会话视图隐藏时也要拿得到窗口句柄)。
+         可见性由 HostNavigator 状态唯一推导(code-behind 的 ApplyPage):会话视图在列表态为 Hidden——
+         渲染区是 Win32 子窗口(airspace 之上,恒压在 WPF 内容之上),必须随页收起,否则列表页被黑色渲染窗
+         整个遮死;Hidden 保布局,渲染区保持已建已排,拨号缝在列表页之下仍拿得到有效句柄。
          键鼠捕获在渲染区(RenderHost)自己的窗口过程里完成(HwndHost 的子窗口在 WPF 空域之外);
          会话视图按源分辨率等比 letterbox(AspectFitDecorator),失焦即释放按下态(SessionInputGate)。 -->
     <Grid>
-        <!-- 会话视图(底层,常驻):M2 的渲染区与状态条原样保留,仅去掉手工地址 / 指纹输入(T11 一键连接取而代之) -->
-        <DockPanel x:Name="SessionView">
+        <!-- 会话视图:M2 的渲染区与状态条原样保留,仅去掉手工地址 / 指纹输入(T11 一键连接取而代之) -->
+        <DockPanel x:Name="SessionView" Visibility="Hidden">
             <StatusBar DockPanel.Dock="Bottom" Padding="8,3">
                 <StatusBarItem><TextBlock x:Name="StateText" Text="未连接" /></StatusBarItem>
                 <Separator />
