@@ -152,8 +152,14 @@ runtime.StateChanged += (_, e) =>
             Console.Error.WriteLine("[qng] mesh: Active,但 overlay 地址未知");
             break;
         case MeshState.Degraded:
-            Console.Error.WriteLine($"[qng] mesh: Degraded({e.Reason}),LAN 直连与发现不受影响");
+        {
+            // R8:#2:ygg 输出尾迹随行(若有)——操作者定位漂移/配置根因不离开控制台
+            var line = $"[qng] mesh: Degraded({e.Reason}),LAN 直连与发现不受影响";
+            if (host.LastStdoutTail is { } tail)
+                line += $";yggdrasil 输出尾迹: {tail}";
+            Console.Error.WriteLine(line);
             break;
+        }
     }
 };
 

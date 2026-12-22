@@ -42,7 +42,12 @@ public sealed record MeshStateChangedEventArgs(MeshState Previous, MeshState Cur
 /// PeerFound 在 mDNS 接收线程上同步回调,处理器不得阻塞/做网络 I/O —— 内部分发到后台任务处理。
 /// M3A-T5:yggdrasil 是<b>可失败子系统</b>——其 StartAsync 失效不上抛,转 Degraded 并由本类的后台
 /// 退避重试循环(复用 <see cref="RestartBackoff"/>;稳定 5 分钟归零语义沿 <see cref="YggdrasilHost"/>)
-/// 继续拉起;成功即回 Active 并更新通告 ov。身份密钥损坏(P0-1)除外:仍 fail-closed 上抛。
+/// 继续拉起;成功即回 Active 并更新通告 ov。
+/// 身份两级策略(R8 裁定,勿"修复"此处豁免):应用身份密钥损坏(<see cref="IdentityKeyException"/>)在
+/// <b>初始启动</b>时 fail-closed 拒绝启动(无法认证,不可降级);ygg overlay 身份漂移(宿主按其
+/// fail-closed 契约抛 <see cref="InvalidOperationException"/>)归入 Degraded——永不携错误身份 Active
+/// (每次重试必再失败)、不通告 ov、漂移全文进 Reason/横幅,与宿主看门狗把启动后漂移按横幅+退避重试
+/// 处理同口径;重试循环中 <see cref="IdentityKeyException"/> 按瞬态退避重试(服务已在运行,修复后自动恢复)。
 /// </remarks>
 public sealed class MeshRuntime
 {
@@ -124,8 +129,9 @@ public sealed class MeshRuntime
 
     /// <summary>
     /// 启动宿主:先订阅 PeerFound(启动期间的发现不丢),再依次起 yggdrasil → mDNS 通告 → mDNS 发现。
-    /// yggdrasil 起不来不上抛(T5):转 Degraded(mDNS 照常启动,LAN 直连与发现不受影响)并转入后台退避重试;
-    /// 身份密钥损坏(P0-1)与调用方取消仍上抛。只允许调用一次:mDNS 实例不可 Stop 后再 Start(见 remarks)。
+    /// yggdrasil 起不来不上抛(T5):转 Degraded(mDNS 照常启动,LAN 直连与发现不受影响)并转入后台退避重试。
+    /// 仅初始启动例外仍上抛:身份密钥损坏(P0-1,两级身份策略的 fail-closed 档)与调用方取消;
+    /// overlay 身份漂移按两级策略归 Degraded(见 remarks R8 裁定)。只允许调用一次:mDNS 实例不可 Stop 后再 Start(见 remarks)。
     /// </summary>
     public async Task StartAsync(CancellationToken ct)
     {
@@ -149,11 +155,16 @@ public sealed class MeshRuntime
         }
         catch (IdentityKeyException)
         {
-            throw; // P0-1 fail-closed:身份损坏必须拒绝启动,绝不降级带病运行
+            // 两级身份策略·初始启动档(类 remarks R8 裁定):应用身份密钥损坏 = fail-closed 拒绝启动
+            // (无法认证,不可降级);ygg overlay 身份漂移不在此档——宿主按其 fail-closed 契约抛
+            // InvalidOperationException,走下一档归 Degraded
+            throw;
         }
         catch (Exception ex)
         {
-            // T5:ygg 起不来不再上抛——LAN 直连、mDNS 发现与会话照常
+            // T5:ygg 起不来不再上抛——LAN 直连、mDNS 发现与会话照常。
+            // 含 ygg overlay 身份漂移(宿主抛 InvalidOperationException):归入 Degraded(R8 裁定)——
+            // 永不携错误身份 Active(每次重试必再失败)、不通告 ov、漂移全文在此入 Reason/横幅
             degradedReason = Flatten(ex);
         }
 
@@ -255,7 +266,16 @@ public sealed class MeshRuntime
         }
 
         _discovery.PeerFound -= OnPeerFound;
-        await retry.ConfigureAwait(false); // 在途重试(含成功路径的 ov 更新)结束后才拆子系统
+        try
+        {
+            await retry.ConfigureAwait(false); // 在途重试(含成功路径的 ov 更新)结束后才拆子系统
+        }
+        catch (Exception ex)
+        {
+            // 重试任务自身故障不得中断子系统收尾:记录后照常拆(失败细节已在其内部记录)
+            Console.Error.WriteLine($"[qng] mesh: 停止等待重试收束异常,继续停止:{Flatten(ex)}");
+        }
+
         await _discovery.StopAsync().ConfigureAwait(false);
         await _advertiser.StopAsync().ConfigureAwait(false);
         await _host.StopAsync().ConfigureAwait(false);
@@ -346,7 +366,9 @@ public sealed class MeshRuntime
             }
             catch (Exception ex)
             {
-                // 单次重试失败:状态未变(Degraded),不发新事件;记录后续期,继续退避
+                // 单次重试失败:状态未变(Degraded),不发新事件;记录后续期,继续退避。
+                // 含应用密钥损坏(IdentityKeyException)与 overlay 漂移:两级身份策略下重试期一律按
+                // 瞬态退避重试(服务已在运行,修复后自动恢复;漂移每次重试必再失败,日志持续如实可见)
                 Console.Error.WriteLine(
                     $"[qng] mesh: yggdrasil 第 {attempt} 次重试失败,继续退避:{Flatten(ex)}");
                 continue;
@@ -412,7 +434,8 @@ public sealed class MeshRuntime
 
     /// <summary>
     /// 状态跃迁:检查+置位同一临界区(禁止 Stopped 复活与同态重复事件),锁外发事件
-    /// (处理器慢/异常不拖住状态机;调用方以返回值判断跃迁是否发生)。从未停止的运行态才可跃迁。
+    /// (处理器慢/异常不拖住状态机;调用方以返回值判断跃迁是否发生)。从未停止的运行态才可跃迁;
+    /// 停止流程已启动(<see cref="_stopped"/> 已置)后仅许落 Stopped——停止竞态期不再闪现运行态跃迁与横幅。
     /// </summary>
     private bool Transition(MeshState next, string? reason)
     {
@@ -425,6 +448,11 @@ public sealed class MeshRuntime
                 return false;
             }
 
+            if (_stopped && next != MeshState.Stopped)
+            {
+                return false; // 停止竞态:重试成功等在途动作不再把状态带回运行态(横幅如实)
+            }
+
             previous = _state;
             _state = next;
             handlers = StateChanged;
@@ -434,7 +462,11 @@ public sealed class MeshRuntime
         return true;
     }
 
-    /// <summary>Active 后武装稳定计时器:稳定 ≥5 分钟归零退避(语义沿 YggdrasilHost);停止时作废。</summary>
+    /// <summary>
+    /// Active 后武装稳定计时器:稳定 ≥5 分钟归零退避(语义沿 YggdrasilHost);停止时作废。
+    /// 当前无 Active→Degraded 跃迁路径,退避序列在唯一一段 Degraded 期内单调递增,本计时器暂为
+    /// 语义对齐预留(无从 Degraded 再起需要更大退避的场景);未来引入该路径时须随跃迁作废并重挂本计时器。
+    /// </summary>
     private void ArmStabilityTimer()
     {
         lock (_stateGate)
