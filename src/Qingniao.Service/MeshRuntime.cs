@@ -72,6 +72,7 @@ public sealed class MeshRuntime
     private readonly CancellationTokenSource _lifetimeCts = new();
 
     private MeshState _state = MeshState.Starting;
+    private string? _degradedReason;
     private bool _started;
     private bool _stopped;
     private Task _retryTask = Task.CompletedTask;
@@ -112,6 +113,16 @@ public sealed class MeshRuntime
     public MeshState State
     {
         get { lock (_stateGate) return _state; }
+    }
+
+    /// <summary>
+    /// 进入 <see cref="MeshState.Degraded"/> 的原因(ygg 错误尾迹,单行;与 <see cref="StateChanged"/> 事件携带的
+    /// Reason 同源,跃迁发生时存档,M3A-T12 R17 status 命令按此如实上报)。仅 Degraded 态非 null:
+    /// 跃入 Degraded 存入,跃出(含停止)清空——降级原因不残留到非降级态。
+    /// </summary>
+    public string? DegradedReason
+    {
+        get { lock (_stateGate) return _degradedReason; }
     }
 
     /// <summary>
@@ -455,6 +466,7 @@ public sealed class MeshRuntime
 
             previous = _state;
             _state = next;
+            _degradedReason = next == MeshState.Degraded ? reason : null; // 原因只属于 Degraded:跃出即清空
             handlers = StateChanged;
         }
 

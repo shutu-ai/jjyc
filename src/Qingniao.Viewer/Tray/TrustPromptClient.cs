@@ -47,9 +47,16 @@ public sealed record TrustChannelStateEventArgs(TrustChannelState State);
 /// <para><b>线程与 WPF</b>:读取在管道后台线程上;<see cref="PromptReceived"/> / <see cref="ChannelStateChanged"/>
 /// 经构造时捕获的 <see cref="SynchronizationContext"/>(WPF UI 线程 = Dispatcher)投递,无上下文(测试 / 控制台)
 /// 时在管道线程直接引发;订阅者异常被记录,不杀伤重连循环。</para>
+/// <para><b>信任管理命令</b>(M3A-T12,<see cref="ITrustCommandClient"/>;R13 裁定):命令与询问挂机是两种连接,
+/// 互不复用——每个命令方法开一条<b>短命命令连接</b>:连接 → 服务端 PID 核验(与挂机连接同一道门)→ <b>立即</b>发首条
+/// 命令(服务端 250ms 首帧意图嗅探窗内)→ 读一条应答 → 就地断开(服务端命令会话读到 EOF 随即收摊)。绝不走挂机
+/// 连接发命令(挂机连接没有服务端读者,发了也无人应答),也绝不驻留命令连接(服务端实例上限 2,命令连接驻留会把
+/// 询问挂机挤出名额)。命令彼此经内部信号量串行(一次至多一条命令连接,与实例上限的设计口径一致);
+/// 「无应答然后 EOF」、error 应答、应答形状非法、核验未过一律 <see cref="TrustCommandFailedException"/> 上抛,
+/// 绝不静默当作成功。</para>
 /// </summary>
 [SupportedOSPlatform("windows")]
-public sealed class TrustPromptClient : IAsyncDisposable
+public sealed class TrustPromptClient : IAsyncDisposable, ITrustCommandClient
 {
     /// <summary>管道名(不含 <c>\\.\pipe\</c> 前缀;与 Qingniao.Service.Ipc.TrustIpcServer.PipeName 逐字一致)。</summary>
     public const string PipeName = "qingniao-tray-control";
@@ -63,6 +70,28 @@ public sealed class TrustPromptClient : IAsyncDisposable
     /// <summary>应答消息类型(托盘 → 服务)。</summary>
     internal const string AnswerMessageType = "trust-answer";
 
+    /// <summary>命令消息类型(托盘 → 服务;M3A-T12,与 Qingniao.Service.Ipc.TrustIpcServer 同名常量逐字一致,
+    /// TrustPromptClientTests 钉住两侧相等)。</summary>
+    internal const string ListCommandType = "trust-list";
+
+    internal const string RevokeCommandType = "revoke";
+
+    internal const string UndenyCommandType = "undeny";
+
+    internal const string RenameCommandType = "rename";
+
+    /// <summary>状态观察命令(M3A-T12 R17):应答 mesh 状态与会话进行中布尔。</summary>
+    internal const string StatusCommandType = "status";
+
+    /// <summary>命令应答消息类型(服务 → 托盘;与 TrustIpcServer 同名常量逐字一致)。</summary>
+    internal const string ListResultMessageType = "trust-list-result";
+
+    internal const string StatusResultMessageType = "status-result";
+
+    internal const string OkReplyType = "ok";
+
+    internal const string ErrorReplyType = "error";
+
     /// <summary>已安装服务(本机被控端)的 SCM 服务名(T13 安装口径:sc create jjyc …)。</summary>
     public const string ServiceName = "jjyc";
 
@@ -74,6 +103,9 @@ public sealed class TrustPromptClient : IAsyncDisposable
 
     /// <summary>单次连接尝试的上限(管道名不存在时 ConnectAsync 到点失败,进入退避)。</summary>
     internal static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>命令应答等待上限(M3A-T12):命令连接短命,应答超时按失败收场(连接就地关闭),界面不得无限挂起。</summary>
+    internal static readonly TimeSpan CommandReplyTimeout = TimeSpan.FromSeconds(5);
 
     /// <summary>服务端 PID 核验缝:给定管道服务端进程 PID,返回「这是本机服务进程」判定;false = fail-closed。</summary>
     public delegate bool ServerProcessVerifier(int serverProcessId);
@@ -100,6 +132,10 @@ public sealed class TrustPromptClient : IAsyncDisposable
     private Connection? _current;
 
     private string? _pendingRequestId;
+
+    /// <summary>命令连接闸(M3A-T12):命令彼此串行,同一时刻至多一条命令连接(服务端实例上限 2 的设计口径:
+    /// 挂机连接 + 一条命令连接并存,命令连接驻留会挤掉询问挂机的名额)。</summary>
+    private readonly SemaphoreSlim _commandGate = new(1, 1);
 
     private CancellationTokenSource? _lifetime;
 
@@ -305,6 +341,214 @@ public sealed class TrustPromptClient : IAsyncDisposable
         _lifetime?.Dispose();
     }
 
+    // ------------------------------------------------------------ 信任管理命令(M3A-T12;R13 短命命令连接)
+
+    /// <inheritdoc/>
+    public async Task<IReadOnlyList<TrustEntryDto>> ListAsync(CancellationToken cancellationToken = default)
+    {
+        var reply = await SendCommandAsync(Command(ListCommandType, new { v = ProtocolVersion }), cancellationToken)
+            .ConfigureAwait(false);
+        return reply.Message.Type switch
+        {
+            ListResultMessageType => ParseTrustList(reply.Message.Body),
+            ErrorReplyType => throw ErrorReply(reply),
+            _ => throw UnexpectedReply(reply, ListResultMessageType),
+        };
+    }
+
+    /// <inheritdoc/>
+    public Task RevokeAsync(string fingerprint, CancellationToken cancellationToken = default) =>
+        SendFingerprintCommandAsync(RevokeCommandType, fingerprint, cancellationToken);
+
+    /// <inheritdoc/>
+    public Task UndenyAsync(string fingerprint, CancellationToken cancellationToken = default) =>
+        SendFingerprintCommandAsync(UndenyCommandType, fingerprint, cancellationToken);
+
+    /// <inheritdoc/>
+    public async Task RenameAsync(string fingerprint, string displayName, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(fingerprint);
+        ArgumentException.ThrowIfNullOrWhiteSpace(displayName); // 服务端同拒空白名;客户端先拒一次(边界校验)
+        await SendOkCommandAsync(
+            Command(RenameCommandType, new { v = ProtocolVersion, fingerprint, displayName }),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc/>
+    public async Task<ServiceStatusDto> QueryStatusAsync(CancellationToken cancellationToken = default)
+    {
+        var reply = await SendCommandAsync(Command(StatusCommandType, new { v = ProtocolVersion }), cancellationToken)
+            .ConfigureAwait(false);
+        return reply.Message.Type switch
+        {
+            StatusResultMessageType => ParseStatus(reply.Message.Body),
+            ErrorReplyType => throw ErrorReply(reply),
+            _ => throw UnexpectedReply(reply, StatusResultMessageType),
+        };
+    }
+
+    /// <summary>发一条指纹命令(revoke / undeny):ok 即成功,error 的 message 原样进异常,不静默。</summary>
+    private Task SendFingerprintCommandAsync(string commandType, string fingerprint, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(fingerprint);
+        return SendOkCommandAsync(
+            Command(commandType, new { v = ProtocolVersion, fingerprint }), cancellationToken);
+    }
+
+    /// <summary>发一条以 ok / error 应答的命令;error 的 message 原样保留,其余应答类型 fail-closed。</summary>
+    private async Task SendOkCommandAsync(HelperControlMessage command, CancellationToken cancellationToken)
+    {
+        var reply = await SendCommandAsync(command, cancellationToken).ConfigureAwait(false);
+        switch (reply.Message.Type)
+        {
+            case OkReplyType:
+                return;
+            case ErrorReplyType:
+                throw ErrorReply(reply);
+            default:
+                throw UnexpectedReply(reply, OkReplyType);
+        }
+    }
+
+    /// <summary>
+    /// 一条命令的完整短命连接(R13 裁定的命令连接形态):连接 → 服务端 PID 核验(与询问挂机同一道门)→
+    /// <b>立即</b>发首条命令(服务端 250ms 首帧意图嗅探窗内可辨)→ 读一条应答 → 就地断开(服务端命令会话读到
+    /// EOF 随即收摊)。命令彼此经 <see cref="_commandGate"/> 串行(服务端实例上限 2 的设计口径:挂机连接 +
+    /// 一条命令连接并存)。任何失败——连不上、核验未过、「无应答然后 EOF」、应答超时、应答形状非法——一律
+    /// <see cref="TrustCommandFailedException"/> 上抛(绝不静默当作成功),连接一律就地关闭,不留半开实例。
+    /// </summary>
+    private async Task<HelperControlLine> SendCommandAsync(HelperControlMessage command, CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+        await _commandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        NamedPipeClientStream? pipe = null;
+        try
+        {
+            pipe = new NamedPipeClientStream(".", _pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            await pipe.ConnectAsync((int)ConnectTimeout.TotalMilliseconds, cancellationToken).ConfigureAwait(false);
+            if (!TryVerifyServerIdentity(pipe, out var serverPid, channel: "命令连接"))
+            {
+                // R9 门对命令连接同样有效:身份证实不了就当不是服务——命令绝不发出,断开(fail-closed)
+                throw new TrustCommandFailedException(
+                    $"命令连接的服务端核验未通过(pid={serverPid} 不是本机服务进程),命令未发出(fail-closed)。");
+            }
+
+            var codec = new HelperPipeCodec(pipe);
+            await codec.WriteControlAsync(command, cancellationToken).ConfigureAwait(false); // 核验通过后立即发
+
+            using var replyDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            replyDeadline.CancelAfter(CommandReplyTimeout);
+            HelperPipeMessage message;
+            try
+            {
+                message = await codec.ReadAsync(replyDeadline.Token).ConfigureAwait(false);
+            }
+            catch (EndOfStreamException exception)
+            {
+                // R13:「无应答然后 EOF」= 失败——命令结局无法确认,绝不当作成功
+                throw new TrustCommandFailedException("服务端未应答命令即断开,命令结局无法确认,不当作成功。", exception);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TrustCommandFailedException($"服务未在 {CommandReplyTimeout.TotalSeconds:0} 秒内应答命令。");
+            }
+
+            return message is HelperControlLine line
+                ? line
+                : throw new TrustCommandFailedException("命令应答收到帧消息(协议违例),fail-closed。");
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException and not TrustCommandFailedException)
+        {
+            // 连不上(服务未装 / 名额占满到点)与通道故障:统一包成命令失败,调用方如实呈现
+            throw new TrustCommandFailedException($"无法连接信任服务(管道 {_pipeName}):{exception.Message}", exception);
+        }
+        finally
+        {
+            if (pipe is not null)
+                await pipe.DisposeAsync().ConfigureAwait(false); // 应答到手(或失败):命令连接就地断开,不驻留
+            _commandGate.Release();
+        }
+    }
+
+    /// <summary>解 trust-list-result 体:trusted[] + denied[] 各条 {fingerprint, displayName};任一不符即 fail-closed。</summary>
+    private static IReadOnlyList<TrustEntryDto> ParseTrustList(JsonElement body)
+    {
+        if (body.ValueKind != JsonValueKind.Object
+            || !body.TryGetProperty("trusted", out var trusted)
+            || !body.TryGetProperty("denied", out var denied)
+            || trusted.ValueKind != JsonValueKind.Array
+            || denied.ValueKind != JsonValueKind.Array)
+        {
+            throw new TrustCommandFailedException("trust-list-result 的形状非法(缺 trusted / denied 数组),fail-closed。");
+        }
+
+        var entries = new List<TrustEntryDto>();
+        AppendEntries(trusted, isDenied: false, entries);
+        AppendEntries(denied, isDenied: true, entries);
+        return entries;
+    }
+
+    private static void AppendEntries(JsonElement array, bool isDenied, List<TrustEntryDto> into)
+    {
+        foreach (var entry in array.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.Object
+                || !entry.TryGetProperty("fingerprint", out var fingerprint)
+                || fingerprint.ValueKind != JsonValueKind.String
+                || fingerprint.GetString() is not { Length: > 0 } value
+                || !entry.TryGetProperty("displayName", out var displayName)
+                || displayName.ValueKind != JsonValueKind.String)
+            {
+                throw new TrustCommandFailedException("trust-list-result 的条目形状非法(fail-closed)。");
+            }
+
+            into.Add(new TrustEntryDto(value, displayName.GetString()!, isDenied));
+        }
+    }
+
+    /// <summary>解 status-result 体:sessionActive(布尔,必须)+ state / reason(字符串或 null);任一不符即 fail-closed。</summary>
+    private static ServiceStatusDto ParseStatus(JsonElement body)
+    {
+        if (body.ValueKind != JsonValueKind.Object
+            || !body.TryGetProperty("sessionActive", out var sessionActive)
+            || sessionActive.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            throw new TrustCommandFailedException("status-result 的形状非法(缺 sessionActive 布尔),fail-closed。");
+        }
+
+        return new ServiceStatusDto(
+            OptionalString(body, "state"),
+            OptionalString(body, "reason"),
+            sessionActive.ValueKind == JsonValueKind.True);
+    }
+
+    /// <summary>可选字符串字段:缺省或 JSON null(如「mesh 运行时未接线」)如实为 null,消费方按未知呈现。</summary>
+    private static string? OptionalString(JsonElement body, string name) =>
+        body.TryGetProperty(name, out var element) && element.ValueKind == JsonValueKind.String
+            ? element.GetString()
+            : null;
+
+    private static HelperControlMessage Command(string type, object body) => new()
+    {
+        Type = type,
+        Body = JsonSerializer.SerializeToElement(body),
+    };
+
+    /// <summary>把服务端 error 应答转成命令失败:message 原样保留(服务端语义错误可修复重试,如实呈现)。</summary>
+    private static TrustCommandFailedException ErrorReply(HelperControlLine reply)
+    {
+        var message = reply.Message.Body.ValueKind == JsonValueKind.Object
+            && reply.Message.Body.TryGetProperty("message", out var element)
+            && element.ValueKind == JsonValueKind.String
+            ? element.GetString()
+            : null;
+        return new TrustCommandFailedException(
+            message is { Length: > 0 } text ? $"服务端拒绝:{text}" : "服务端以 error 应答,但未附原因。");
+    }
+
+    private static TrustCommandFailedException UnexpectedReply(HelperControlLine reply, string expectedType) =>
+        new($"命令应答类型不符(期望 {expectedType},收到 {reply.Message.Type}),fail-closed。");
+
     // ------------------------------------------------------------ 连接循环
 
     private async Task RunAsync(CancellationToken cancellationToken)
@@ -381,13 +625,14 @@ public sealed class TrustPromptClient : IAsyncDisposable
         }
     }
 
-    /// <summary>取管道服务端 PID 并核验「这就是本机服务进程」;查询失败同样视为未通过(fail-closed)。</summary>
-    private bool TryVerifyServerIdentity(NamedPipeClientStream pipe, out int serverPid)
+    /// <summary>取管道服务端 PID 并核验「这就是本机服务进程」;查询失败同样视为未通过(fail-closed)。
+    /// <paramref name="channel"/> 仅用于日志措辞(询问挂机 / 命令连接同走这道门)。</summary>
+    private bool TryVerifyServerIdentity(NamedPipeClientStream pipe, out int serverPid, string channel = "询问通道")
     {
         if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out var pid))
         {
             serverPid = 0;
-            _log.Warn($"[trust-tray] 询问通道服务端 PID 查询失败(Win32={Marshal.GetLastWin32Error()}),核验未通过,断开(fail-closed)。");
+            _log.Warn($"[trust-tray] {channel}服务端 PID 查询失败(Win32={Marshal.GetLastWin32Error()}),核验未通过,断开(fail-closed)。");
             return false;
         }
 
@@ -395,7 +640,7 @@ public sealed class TrustPromptClient : IAsyncDisposable
         if (_verifyServer(serverPid))
             return true;
 
-        _log.Warn($"[trust-tray] 询问通道服务端核验未通过(pid={serverPid} 不是本机服务进程),断开且不显示其询问(fail-closed)。");
+        _log.Warn($"[trust-tray] {channel}服务端核验未通过(pid={serverPid} 不是本机服务进程),断开(fail-closed)。");
         return false;
     }
 

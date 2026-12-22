@@ -78,7 +78,8 @@ public sealed class TrustIpcServer : IAsyncDisposable
     /// <summary>应答消息类型(托盘 → 服务)。</summary>
     public const string AnswerMessageType = "trust-answer";
 
-    /// <summary>命令消息类型(托盘 → 服务,客户端请求-响应;M3A-T7):连接后立即发首条命令,同一连接可连续多条。</summary>
+    /// <summary>命令消息类型(托盘 → 服务,客户端请求-响应;M3A-T7):连接后立即发首条命令,同一连接可连续多条。
+    /// M3A-T12 增补 <see cref="StatusCommandType"/>(R17:托盘状态的数据源,只读观察)。</summary>
     public const string ListCommandType = "trust-list";
 
     public const string RevokeCommandType = "revoke";
@@ -87,8 +88,15 @@ public sealed class TrustIpcServer : IAsyncDisposable
 
     public const string RenameCommandType = "rename";
 
-    /// <summary>命令应答消息类型(服务 → 托盘;M3A-T7):trust-list 成功以 trust-list-result 应答,其余成功以 ok 应答,失败一律 error。</summary>
+    /// <summary>状态观察命令(托盘 → 服务;M3A-T12 R17):应答 mesh 子系统状态(含 Degraded 的降级原因)与「会话进行中」布尔。</summary>
+    public const string StatusCommandType = "status";
+
+    /// <summary>命令应答消息类型(服务 → 托盘;M3A-T7):trust-list 成功以 trust-list-result 应答,status 成功以
+    /// status-result 应答(M3A-T12 R17),其余成功以 ok 应答,失败一律 error。</summary>
     public const string ListResultMessageType = "trust-list-result";
+
+    /// <summary>状态应答消息类型(服务 → 托盘;M3A-T12 R17):<c>{"state":"Active","reason":null,"sessionActive":false}</c>。</summary>
+    public const string StatusResultMessageType = "status-result";
 
     public const string OkReplyType = "ok";
 
@@ -464,12 +472,13 @@ public sealed class TrustIpcServer : IAsyncDisposable
         return (AttachIntent.Command, line);
     }
 
-    /// <summary>该控制行是否为信任管理命令(M3A-T7 命令面四种之一)。</summary>
+    /// <summary>该控制行是否为信任管理命令(M3A-T7 命令面 + M3A-T12 R17 的 status 观察命令)。</summary>
     private static bool IsCommandFrame(HelperControlMessage message) =>
         message.Type is TrustIpcServer.ListCommandType
             or TrustIpcServer.RevokeCommandType
             or TrustIpcServer.UndenyCommandType
-            or TrustIpcServer.RenameCommandType;
+            or TrustIpcServer.RenameCommandType
+            or TrustIpcServer.StatusCommandType;
 
     /// <summary>补位下一个监听实例(首帧嗅探前调用):嗅探窗内名字仍常驻——听端一侧的核验不留可趁空窗。
     /// 名额占满(询问在途 / 命令会话占用)时创建失败:名字仍由那些活动实例注册,循环顶端照既有退避再建。</summary>

@@ -31,7 +31,25 @@ public interface ITrustCommandExecutor
     /// <exception cref="ArgumentException">指纹格式非法、显示名空白,或受信表中没有该指纹。</exception>
     /// <exception cref="TrustListException">落盘失败(内存状态不变)。</exception>
     void Rename(string fingerprint, string displayName);
+
+    /// <summary>
+    /// <c>status</c>(M3A-T12 R17,只读观察):服务侧状态快照——mesh 子系统状态(T5,含 Degraded 的降级原因)
+    /// 与「是否有会话正在进行」(协调器状态,布尔即够)。托盘的 Active(会话中)/ Degraded 图标据此如实呈现,
+    /// 不再硬编码 false。只读命令,不改任何状态;返回值仅描述取值时刻的快照。
+    /// </summary>
+    ServiceStatusReport Status();
 }
+
+/// <summary>
+/// 服务状态快照(M3A-T12 R17,<c>status</c> 命令的应答载荷;不可变)。
+/// </summary>
+/// <param name="MeshState">
+/// mesh 子系统状态(T5 <see cref="MeshState"/> 的名字,序列化为字符串:Starting/Active/Degraded/Stopped);
+/// null = mesh 运行时未接线(测试缝),消费方须按「未知」呈现,不得推断为健康。
+/// </param>
+/// <param name="Reason">进入 Degraded 的原因(ygg 错误尾迹,单行;仅 Degraded 态非 null)。</param>
+/// <param name="SessionActive">是否有会话正在进行(协调器状态 = Active;握手中不算「正在查看 / 控制本机」)。</param>
+public sealed record ServiceStatusReport(MeshState? MeshState, string? Reason, bool SessionActive);
 
 /// <summary>
 /// 信任管理命令的生产执行(M3A-T7,审批修订):语义 = TrustList 的受信 / 拒绝表操作 + 撤销时的会话终止(R4,
@@ -44,15 +62,19 @@ public sealed class TrustCommandProcessor : ITrustCommandExecutor
 {
     private readonly TrustList _trustList;
 
-    /// <summary>撤销时按指纹终止活动会话;null = 测试缝(仅表操作,审计如实记「无活动会话」)。</summary>
+    /// <summary>撤销时按指纹终止活动会话,status 按其状态如实报「会话中」;null = 测试缝(仅表操作,审计如实记「无活动会话」)。</summary>
     private readonly SessionCoordinator? _coordinator;
 
-    /// <summary>构造(生产):命令作用于该信任列表,撤销经该协调器终止会话。</summary>
-    public TrustCommandProcessor(TrustList trustList, SessionCoordinator? coordinator)
+    /// <summary>status 按其状态如实报 mesh 状态与降级原因;null = 测试缝(状态报 null =「未接线」,不谎报健康)。</summary>
+    private readonly MeshRuntime? _runtime;
+
+    /// <summary>构造(生产):命令作用于该信任列表,撤销经该协调器终止会话,status 读该 mesh 运行时。</summary>
+    public TrustCommandProcessor(TrustList trustList, SessionCoordinator? coordinator = null, MeshRuntime? runtime = null)
     {
         ArgumentNullException.ThrowIfNull(trustList);
         _trustList = trustList;
         _coordinator = coordinator;
+        _runtime = runtime;
     }
 
     /// <inheritdoc/>
@@ -88,4 +110,10 @@ public sealed class TrustCommandProcessor : ITrustCommandExecutor
 
     /// <inheritdoc/>
     public void Rename(string fingerprint, string displayName) => _trustList.Rename(fingerprint, displayName);
+
+    /// <inheritdoc/>
+    public ServiceStatusReport Status() => new(
+        _runtime?.State,
+        _runtime is { State: MeshState.Degraded } ? _runtime.DegradedReason : null, // 原因只属于 Degraded,不残留到其他态
+        _coordinator is { } coordinator && coordinator.State == SessionState.Active);
 }

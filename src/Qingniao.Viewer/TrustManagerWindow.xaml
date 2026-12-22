@@ -1,0 +1,93 @@
+<Window x:Class="Qingniao.Viewer.TrustManagerWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="信任管理 — jjyc" Width="780" Height="540" MinWidth="680" MinHeight="440"
+        WindowStartupLocation="CenterScreen" ResizeMode="CanResize">
+    <!-- 信任管理(M3A-T12):受信 / 拉黑两列 + 行操作(撤销须二次确认,解除拉黑,改名),本机指纹带外核对锚点
+         置顶醒目呈现。全部逻辑在 TrustManagerViewModel(视图模型测试覆盖),这里只有界面与对话框;服务不可达
+         (ServiceAvailable=false)时动作按钮由 code-behind 统一禁用并在状态区提示。 -->
+    <DockPanel Margin="16,12">
+        <!-- 本机指纹(带外核对锚点):prominently 显示——对端批准本机前应核对此串,本机批准对端亦然 -->
+        <Border DockPanel.Dock="Top" Padding="10,8" Margin="0,0,0,10" CornerRadius="4"
+                BorderThickness="1"
+                BorderBrush="{DynamicResource {x:Static SystemColors.ControlDarkBrushKey}}"
+                Background="{DynamicResource {x:Static SystemColors.ControlLightLightBrushKey}}">
+            <StackPanel>
+                <TextBlock FontWeight="SemiBold" Text="本机指纹(带外核对锚点:请通过电话 / 当面等带外渠道与对端核对)" />
+                <TextBlock x:Name="OwnFingerprintText" Text="{Binding OwnFingerprintText}" FontFamily="Consolas"
+                           FontSize="15" FontWeight="Bold" TextWrapping="Wrap" Margin="0,4,0,0"
+                           ToolTip="本机被控端身份指纹(SHA-256 前 16 位十六进制)。" />
+            </StackPanel>
+        </Border>
+
+        <!-- 底部:状态 / 错误文案(加载结局、操作结局、服务不可达提示) -->
+        <TextBlock DockPanel.Dock="Bottom" x:Name="StatusFooter" Margin="0,10,0,0" TextWrapping="Wrap"
+                   Text="{Binding StatusText, FallbackValue=…}"
+                   Foreground="{DynamicResource {x:Static SystemColors.HighlightBrushKey}}" />
+
+        <!-- 底部动作条:选中行决定可用动作(受信行:撤销 / 改名;拉黑行:解除拉黑);服务不可达全部禁用 -->
+        <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="0,10,0,0">
+            <Button x:Name="RevokeButton" Content="撤销…" MinWidth="88" Height="28" Click="Revoke_Click"
+                    ToolTip="撤销信任(→ 拉黑,立即生效:新连接被拒,正在进行的会话被终止;须二次确认)" />
+            <TextBlock Text="改名:" VerticalAlignment="Center" Margin="16,0,4,0" />
+            <TextBox x:Name="RenameBox" Width="170" Height="28" VerticalContentAlignment="Center" />
+            <Button x:Name="RenameButton" Content="改名" MinWidth="72" Height="28" Margin="6,0,0,0" Click="Rename_Click"
+                    ToolTip="改受信设备的显示名(改名绝不创建受信)" />
+            <Button x:Name="UndenyButton" Content="解除拉黑" MinWidth="88" Height="28" Margin="16,0,0,0" Click="Undeny_Click"
+                    ToolTip="解除拉黑(→ 未知;服务端同时清除其重连退避窗,下次连接将重新询问)" />
+            <Button x:Name="RefreshButton" Content="刷新" MinWidth="72" Height="28" Margin="16,0,0,0" Click="Refresh_Click"
+                    ToolTip="重读服务端信任列表" />
+        </StackPanel>
+
+        <!-- 受信 / 拉黑两列:身份以指纹为准(全串在悬浮提示),名称撞名无碍 -->
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="16" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <DockPanel Grid.Column="0">
+                <TextBlock DockPanel.Dock="Top" Text="受信设备" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,4" />
+                <ListView x:Name="TrustedList" ItemsSource="{Binding TrustedRows}" SelectionMode="Single">
+                    <ListView.View>
+                        <GridView>
+                            <GridViewColumn Header="名称" Width="200" DisplayMemberBinding="{Binding DisplayName}" />
+                            <GridViewColumn Width="120" DisplayMemberBinding="{Binding FingerprintShort}">
+                                <GridViewColumn.Header>
+                                    <GridViewColumnHeader Content="指纹(前 8 位)"
+                                                          ToolTip="完整指纹以选中行的悬浮提示为准;核对请用窗口顶部的本机指纹同式全串" />
+                                </GridViewColumn.Header>
+                            </GridViewColumn>
+                        </GridView>
+                    </ListView.View>
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem">
+                            <Setter Property="ToolTip" Value="{Binding Fingerprint}" />
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                </ListView>
+            </DockPanel>
+            <DockPanel Grid.Column="2">
+                <TextBlock DockPanel.Dock="Top" Text="已拉黑(撤销过的设备)" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,4" />
+                <ListView x:Name="DeniedList" ItemsSource="{Binding DeniedRows}" SelectionMode="Single">
+                    <ListView.View>
+                        <GridView>
+                            <GridViewColumn Header="名称" Width="200" DisplayMemberBinding="{Binding DisplayName}" />
+                            <GridViewColumn Width="120" DisplayMemberBinding="{Binding FingerprintShort}">
+                                <GridViewColumn.Header>
+                                    <GridViewColumnHeader Content="指纹(前 8 位)"
+                                                          ToolTip="拉黑设备的连接被直接拒绝;解除拉黑后回到未知,重新连接需再次批准" />
+                                </GridViewColumn.Header>
+                            </GridViewColumn>
+                        </GridView>
+                    </ListView.View>
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem">
+                            <Setter Property="ToolTip" Value="{Binding Fingerprint}" />
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                </ListView>
+            </DockPanel>
+        </Grid>
+    </DockPanel>
+</Window>

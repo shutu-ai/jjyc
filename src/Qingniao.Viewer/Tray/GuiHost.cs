@@ -18,9 +18,10 @@ namespace Qingniao.Viewer.Tray;
 /// <para><b>R7(目录生命周期裁定)</b>:网卡变更 → 旧 <see cref="DeviceDirectory"/> 与其 mDNS 发现实例一并
 /// Dispose,<b>携新发现实例重建新目录</b>(库限制:发现实例 Stop→Start 静默失效,一律新建;devices.json 随新目录
 /// 重播种)。重建以信号量串行,失败只记 Error 不弃托盘。</para>
-/// <para><b>托盘状态输入</b>:服务可达性取自询问通道状态(T6 挂机连接);<b>会话中</b>与 <b>mesh 降级</b>当前无协议
-/// 来源(T7 无会话 / mesh 查询命令),输入保持 false,接线点 = <see cref="SetSessionActive"/> /
-/// <see cref="SetMeshDegraded"/>(T11/T12 或后续 T7 扩展接入)——映射本身已测试钉住(TrayStateResolverTests)。</para>
+/// <para><b>托盘状态输入</b>:服务可达性取自询问通道状态(T6 挂机连接);<b>会话中</b>与 <b>mesh 降级</b>自
+/// M3A-T12(R17)起取自服务端 <c>status</c> 命令(经 <see cref="TrustPromptClient.QueryStatusAsync"/> 的短命
+/// 命令连接):按数秒级节奏轮询(通道连上后立即补一次),失败保留上次值如实留痕——映射本身已测试钉住
+/// (TrayStateResolverTests)。离线可由通道不可达直接推导,轮询只在通道可达时进行。</para>
 /// <para><b>退出语义</b>:退出 = 关 GUI(托盘 / 询问通道 / 目录),<b>不停服务</b>(服务是独立进程,SCM 自管)。</para>
 /// </summary>
 internal sealed class GuiHost : IAsyncDisposable
@@ -40,6 +41,12 @@ internal sealed class GuiHost : IAsyncDisposable
     private readonly TrustPromptClient _client;
 
     private readonly TrayHost _tray;
+
+    /// <summary>服务状态轮询(R17):数秒级节奏即可(Active/Degraded 是缓变事实;命令连接短命,轮询廉价)。</summary>
+    private static readonly TimeSpan StatusPollInterval = TimeSpan.FromSeconds(5);
+
+    /// <summary>状态轮询计时器(UI 线程;只在询问通道可达时真正发问)。</summary>
+    private readonly DispatcherTimer _statusTimer;
 
     private readonly SemaphoreSlim _directoryRebuild = new(1, 1);
 
@@ -73,6 +80,8 @@ internal sealed class GuiHost : IAsyncDisposable
         _client = new TrustPromptClient(ComponentLog);
         _client.PromptReceived += OnPromptReceived;
         _client.ChannelStateChanged += OnChannelStateChanged;
+        _statusTimer = new DispatcherTimer(DispatcherPriority.Background, _dispatcher) { Interval = StatusPollInterval };
+        _statusTimer.Tick += (_, _) => PollServiceStatusQuietly();
         _tray = new TrayHost(new TrayHostActions(
             OpenDeviceList: OpenDeviceList,
             OpenTrustManager: ShowTrustManager,
@@ -80,25 +89,26 @@ internal sealed class GuiHost : IAsyncDisposable
             ExitRequested: ExitRequested));
     }
 
-    /// <summary>启动:托盘可见、询问通道开始挂机重连、设备目录装配(尽力而为,失败只记日志)。</summary>
+    /// <summary>启动:托盘可见、询问通道开始挂机重连、状态轮询起步、设备目录装配(尽力而为,失败只记日志)。</summary>
     public void Start()
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         _tray.Start();
         _client.Start();
+        _statusTimer.Start(); // 通道连上时会立即补一次轮询(Tick 只是节奏兜底)
         StartDirectoryAssemblyQuietly();
         UpdateTrayState();
         ComponentLog.Info("[gui-host] 托盘宿主已启动(--tray);退出仅关 GUI,不停服务。");
     }
 
-    /// <summary>托盘状态输入:会话中(安全攸关事实)。T11 会话视图接入;当前无来源,保持 false。</summary>
+    /// <summary>托盘状态输入:会话中(安全攸关事实)。来源:T11 会话视图(查看端视角)+ T12 status 轮询(服务端视角)。</summary>
     public void SetSessionActive(bool sessionActive)
     {
         _sessionActive = sessionActive;
         UpdateTrayState();
     }
 
-    /// <summary>托盘状态输入:mesh 降级(T5 状态)。当前无协议来源(T7 无 mesh 查询),保持 false;接线点留档。</summary>
+    /// <summary>托盘状态输入:mesh 降级(T5 状态)。来源:T12 status 轮询(服务端 mesh 运行时状态,诚实呈现)。</summary>
     public void SetMeshDegraded(bool meshDegraded)
     {
         _meshDegraded = meshDegraded;
@@ -114,6 +124,7 @@ internal sealed class GuiHost : IAsyncDisposable
         CloseWindow(ref _trustWindow);
         CloseWindow(ref _deviceWindow);
         CloseWindow(ref _approvalWindow);
+        _statusTimer.Stop(); // 状态轮询随宿主收场(Tick 捕获 this:不停则计时器滞留)
         _tray.Dispose();
         await _client.DisposeAsync();
         await DisposeDirectoryQuietlyAsync();
@@ -144,10 +155,39 @@ internal sealed class GuiHost : IAsyncDisposable
     {
         _serviceReachable = eventArgs.State == TrustChannelState.Connected;
         UpdateTrayState();
+        if (_serviceReachable)
+            PollServiceStatusQuietly(); // 通道刚连上:立即补一次状态查询(不等下一个轮询节拍)
     }
 
     private void UpdateTrayState() => _tray.SetState(
         TrayStateResolver.Resolve(_sessionActive, _meshDegraded, _serviceReachable));
+
+    /// <summary>
+    /// 服务状态轮询(R17,托盘 Active(会话中)/ Degraded 的数据源):经 <see cref="TrustPromptClient"/>
+    /// 的短命命令连接问服务端 mesh 状态与会话占用。只在通道可达时发问(离线已由通道状态直接推导,不必空问);
+    /// 失败只记 Info、保留上次状态(可达性归询问通道管,这里不越权翻转;命令连接短命,单次失败不指明服务处境)。
+    /// </summary>
+    private void PollServiceStatusQuietly()
+    {
+        if (!_serviceReachable)
+            return;
+
+        _ = PollAsync();
+
+        async Task PollAsync()
+        {
+            try
+            {
+                var status = await _client.QueryStatusAsync().ConfigureAwait(true); // UI 线程发起,续体回 UI 线程
+                SetSessionActive(status.SessionActive);
+                SetMeshDegraded(status.MeshDegraded);
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                ComponentLog.Info($"[gui-host] 服务状态查询失败(保留上次状态):{exception.Message}。");
+            }
+        }
+    }
 
     // ------------------------------------------------------------ 菜单动作
 
@@ -185,15 +225,18 @@ internal sealed class GuiHost : IAsyncDisposable
         _deviceWindow.Show();
     }
 
+    /// <summary>打开信任管理(M3A-T12 交付真窗):受信 / 拉黑两列,撤销(二次确认)/ 解除拉黑 / 改名,
+    /// 本机指纹带外核对锚点。命令经询问客户端同一实例的短命命令连接(T7 管道命令面,R13)。</summary>
     private void ShowTrustManager()
     {
+        ComponentLog.Info("[gui-host] 打开信任管理(撤销 / 解除拉黑 / 改名,经 T7 管道命令)。");
         if (FocusExisting(ref _trustWindow))
             return;
 
-        // M3A-T12 交付信任管理界面(撤销 / 解除拉黑 / 改名,经 T7 管道命令)
-        _trustWindow = CreateWindow("信任管理 — jjyc",
-            "信任管理界面在 M3A-T12 交付:撤销、解除拉黑与改名将经服务端 T7 管道命令完成。\n\n"
-            + "当前版本的信任决策入口是连接请求弹窗(允许 / 拒绝)。");
+        _trustWindow = new TrustManagerWindow(new TrustManagerContext(
+            Commands: _client,
+            OwnFingerprint: () => _ownFingerprint,
+            Log: ComponentLog));
         _trustWindow.Show();
     }
 
@@ -253,16 +296,6 @@ internal sealed class GuiHost : IAsyncDisposable
         CloseWindow(ref window);
         return false;
     }
-
-    private static Window CreateWindow(string title, string message) => new()
-    {
-        Title = title,
-        Width = 420,
-        SizeToContent = SizeToContent.Height,
-        WindowStartupLocation = WindowStartupLocation.CenterScreen,
-        ResizeMode = ResizeMode.NoResize,
-        Content = new TextBlock { Margin = new Thickness(24), TextWrapping = TextWrapping.Wrap, Text = message },
-    };
 
     private static void CloseWindow<TWindow>(ref TWindow? window) where TWindow : Window
     {

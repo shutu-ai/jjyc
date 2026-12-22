@@ -5,6 +5,7 @@ using System.Text.Json;
 using Qingniao.Core.Ipc;
 using Qingniao.Core.Logging;
 using Qingniao.Service.Ipc;
+using Qingniao.Service.Session;
 using Qingniao.Viewer.Tray;
 
 namespace Qingniao.Tests;
@@ -26,6 +27,10 @@ public class TrustPromptClientTests
     private static readonly TimeSpan Short = TimeSpan.FromSeconds(15);
 
     private const string FingerprintA = "0123456789abcdef";
+
+    private const string FingerprintB = "fedcba9876543210";
+
+    private const string FingerprintC = "aaaaaaaaaaaaaaaa";
 
     private static string NewPipeName() => $"{TrustPromptClient.PipeName}-test-{Guid.NewGuid():N}";
 
@@ -287,6 +292,203 @@ public class TrustPromptClientTests
             Assert.DoesNotContain(TrustChannelState.Offline, states); // 服务在跑,通道不掉 Offline
         Assert.DoesNotContain(log.Warnings, line => line.Contains("一轮失败", StringComparison.Ordinal));
         Assert.Contains(log.Infos, line => line.Contains("用毕关闭", StringComparison.Ordinal));
+    }
+
+    // ---------------------------------------------------------------- 信任管理命令(M3A-T12;R13 短命命令连接)
+
+    [Fact]
+    public void CommandTypes_AreFixedConstants_MatchingT7Server()
+    {
+        // 线上命令名与应答类型与 T7 服务端逐字一致(客户端不引用 Qingniao.Service,常量在此各表一份,测试钉住)
+        Assert.Equal("trust-list", TrustPromptClient.ListCommandType);
+        Assert.Equal(TrustIpcServer.ListCommandType, TrustPromptClient.ListCommandType);
+        Assert.Equal("revoke", TrustPromptClient.RevokeCommandType);
+        Assert.Equal(TrustIpcServer.RevokeCommandType, TrustPromptClient.RevokeCommandType);
+        Assert.Equal("undeny", TrustPromptClient.UndenyCommandType);
+        Assert.Equal(TrustIpcServer.UndenyCommandType, TrustPromptClient.UndenyCommandType);
+        Assert.Equal("rename", TrustPromptClient.RenameCommandType);
+        Assert.Equal(TrustIpcServer.RenameCommandType, TrustPromptClient.RenameCommandType);
+        Assert.Equal("status", TrustPromptClient.StatusCommandType);
+        Assert.Equal(TrustIpcServer.StatusCommandType, TrustPromptClient.StatusCommandType);
+        Assert.Equal("trust-list-result", TrustPromptClient.ListResultMessageType);
+        Assert.Equal(TrustIpcServer.ListResultMessageType, TrustPromptClient.ListResultMessageType);
+        Assert.Equal("status-result", TrustPromptClient.StatusResultMessageType);
+        Assert.Equal(TrustIpcServer.StatusResultMessageType, TrustPromptClient.StatusResultMessageType);
+        Assert.Equal("ok", TrustPromptClient.OkReplyType);
+        Assert.Equal(TrustIpcServer.OkReplyType, TrustPromptClient.OkReplyType);
+        Assert.Equal("error", TrustPromptClient.ErrorReplyType);
+        Assert.Equal(TrustIpcServer.ErrorReplyType, TrustPromptClient.ErrorReplyType);
+    }
+
+    [Fact]
+    public async Task ListCommand_ParsesTrustedAndDeniedEntries_OverRealT7Server()
+    {
+        var pipeName = NewPipeName();
+        var (list, directory) = NewTempTrustList();
+        try
+        {
+            list.Trust(FingerprintA, "办公室台式机");
+            list.Deny(FingerprintB);
+            await using var server = NewCommandServer(pipeName, list);
+            await using var client = NewClient(pipeName, new CapturingLog());
+
+            var entries = await client.ListAsync().WaitAsync(Short);
+
+            Assert.Equal(2, entries.Count);
+            var trusted = Assert.Single(entries, entry => !entry.IsDenied);
+            Assert.Equal((FingerprintA, "办公室台式机"), (trusted.Fingerprint, trusted.DisplayName));
+            var denied = Assert.Single(entries, entry => entry.IsDenied);
+            // 服务端语义:TrustList.Deny 落盘的拒绝条目显示名为空串(名称不随拉黑保留)——客户端原样透传,不编造
+            Assert.Equal((FingerprintB, string.Empty), (denied.Fingerprint, denied.DisplayName));
+        }
+        finally
+        {
+            TryDeleteDirectory(directory);
+        }
+    }
+
+    [Fact]
+    public async Task RevokeUndenyRename_RoundTrips_MutateServerState()
+    {
+        var pipeName = NewPipeName();
+        var (list, directory) = NewTempTrustList();
+        try
+        {
+            list.Trust(FingerprintA, "pc");
+            list.Deny(FingerprintB);
+            await using var server = NewCommandServer(pipeName, list);
+            await using var client = NewClient(pipeName, new CapturingLog());
+
+            // 改名与解除拉黑:改在受信条目上,解除在拉黑条目上(各自服务端语义)
+            await client.RenameAsync(FingerprintA, "办公室-PC");
+            await client.UndenyAsync(FingerprintB);
+
+            var fresh = new TrustList(list.FilePath); // 文件是持久层:另开实例读回,证明落盘
+            Assert.Equal("办公室-PC", Assert.Single(fresh.Trusted).DisplayName); // 改名生效
+            Assert.Equal(TrustState.Unknown, fresh.Classify(FingerprintB)); // undeny:denied → 未知
+
+            // 撤销:trusted → denied(立即生效的表语义;活动会话终止在服务端,无会话即无)
+            await client.RevokeAsync(FingerprintA);
+            var afterRevoke = new TrustList(list.FilePath);
+            Assert.Empty(afterRevoke.Trusted);
+            Assert.Equal(TrustState.Denied, afterRevoke.Classify(FingerprintA));
+        }
+        finally
+        {
+            TryDeleteDirectory(directory);
+        }
+    }
+
+    [Fact]
+    public async Task Revoke_UnknownFingerprint_ServerErrorSurfacesAsException_NotSilence()
+    {
+        var pipeName = NewPipeName();
+        var (list, directory) = NewTempTrustList();
+        try
+        {
+            list.Trust(FingerprintA, "pc");
+            await using var server = NewCommandServer(pipeName, list);
+            await using var client = NewClient(pipeName, new CapturingLog());
+
+            var exception = await Assert.ThrowsAsync<TrustCommandFailedException>(() => client.RevokeAsync(FingerprintC));
+
+            Assert.Contains("指纹", exception.Message, StringComparison.Ordinal); // 服务端 error 的 message 原样上抛
+            Assert.Equal(TrustState.Trusted, list.Classify(FingerprintA)); // 服务端状态未变
+        }
+        finally
+        {
+            TryDeleteDirectory(directory);
+        }
+    }
+
+    [Fact]
+    public async Task Command_VerificationGate_FailClosed_VerifierFalse_ThrowsWithoutSending()
+    {
+        // R9 门对命令连接同样有效:服务端身份核实不了,命令绝不发出(fail-closed)
+        var pipeName = NewPipeName();
+        var (list, directory) = NewTempTrustList();
+        try
+        {
+            list.Trust(FingerprintA, "pc");
+            await using var server = NewCommandServer(pipeName, list);
+            await using var client = new TrustPromptClient(pipeName, new CapturingLog(), verifyServerPid: _ => false);
+
+            await Assert.ThrowsAsync<TrustCommandFailedException>(() => client.ListAsync());
+
+            Assert.Equal(TrustState.Trusted, list.Classify(FingerprintA)); // 状态未变
+        }
+        finally
+        {
+            TryDeleteDirectory(directory);
+        }
+    }
+
+    [Fact]
+    public async Task Command_NoReplyThenEof_SurfacesAsFailure_NotSilence()
+    {
+        // R13:「无应答然后 EOF」= 失败——裸服务端收下命令后不应答即断开,客户端须以异常收场,不当作成功
+        var pipeName = NewPipeName();
+        await using var silent = HelperPipeSecurity.CreateListeningPipe(
+            pipeName, HelperPipeSecurity.BuildPipeSecurity([CurrentUserSid()]), maxServerInstances: 2);
+        var serverTask = Task.Run(async () =>
+        {
+            await silent.WaitForConnectionAsync(CancellationToken.None);
+            var codec = new HelperPipeCodec(silent);
+            _ = await codec.ReadAsync(CancellationToken.None); // 读走首条命令帧(丢弃),不应答
+            await silent.DisposeAsync(); // 干净断开 → 客户端读到消息边界上的 EOF
+        });
+
+        await using var client = NewClient(pipeName, new CapturingLog());
+        var exception = await Assert.ThrowsAsync<TrustCommandFailedException>(() => client.ListAsync());
+        Assert.Contains("未应答", exception.Message, StringComparison.Ordinal);
+
+        await serverTask.WaitAsync(Short);
+    }
+
+    [Fact]
+    public async Task StatusCommand_ParsesMeshStateAndSessionActive_OverRealT7Server()
+    {
+        // 测试缝的执行件未接 mesh 运行时:state/reason 如实为 null,sessionActive=false(无协调器)
+        var pipeName = NewPipeName();
+        var (list, directory) = NewTempTrustList();
+        try
+        {
+            await using var server = NewCommandServer(pipeName, list);
+            await using var client = NewClient(pipeName, new CapturingLog());
+
+            var status = await client.QueryStatusAsync();
+
+            Assert.Null(status.MeshState);
+            Assert.Null(status.Reason);
+            Assert.False(status.SessionActive);
+            Assert.False(status.MeshDegraded);
+        }
+        finally
+        {
+            TryDeleteDirectory(directory);
+        }
+    }
+
+    /// <summary>命令族夹具:临时信任列表 + 接线执行件的 T7 服务端;测试结束时清理临时目录。</summary>
+    private static TrustIpcServer NewCommandServer(string pipeName, TrustList list) =>
+        new(pipeName, [CurrentUserSid()], new TrustCommandProcessor(list, coordinator: null), new CapturingLog());
+
+    /// <summary>信任列表落临时目录(与 TrustIpcTests 同法);返回目录供清理。</summary>
+    private static (TrustList List, string Directory) NewTempTrustList()
+    {
+        var directory = Directory.CreateTempSubdirectory("qingniao-traycmd-test-").FullName;
+        return (new TrustList(Path.Combine(directory, "trust-list.json")), directory);
+    }
+
+    private static void TryDeleteDirectory(string directory)
+    {
+        try
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+        catch (IOException)
+        {
+        }
     }
 
     [Theory]

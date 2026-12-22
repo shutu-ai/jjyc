@@ -10,7 +10,8 @@ namespace Qingniao.Service.Ipc;
 /// 信任管理命令会话(M3A-T7):一条已核验连接上的命令请求-响应循环——首条命令帧已由常驻接受循环嗅探辨认
 /// (<see cref="TrustIpcServer"/> 的首帧意图嗅探),本类接管该连接直至对端收摊:<b>读一条命令 → 逐命令审计 → 执行
 /// → 应答一条</b>(<c>{"type":"ok"|"error","message"?}</c>;<c>trust-list</c> 成功以
-/// <c>{"type":"trust-list-result",…}</c> 应答)。应答整行写出(不受取消打断),执行语义委托
+/// <c>{"type":"trust-list-result",…}</c> 应答,<c>status</c>(M3A-T12 R17)以
+/// <c>{"type":"status-result",…}</c> 应答)。应答整行写出(不受取消打断),执行语义委托
 /// <see cref="ITrustCommandExecutor"/>。
 /// <para><b>fail-closed 边界</b>:帧形状(未知命令类型、协议版本不符、帧消息、非 JSON 行、行超限)一律协议违例,
 /// 连接就地终止——与询问路径「形状非法按协议违例处置」同一口径;<b>字段问题</b>(缺 fingerprint、非字符串、
@@ -103,6 +104,7 @@ internal sealed class TrustCommandSession
                 TrustIpcServer.RevokeCommandType => await EvaluateFingerprintCommandAsync(line, TrustIpcServer.RevokeCommandType),
                 TrustIpcServer.UndenyCommandType => await EvaluateFingerprintCommandAsync(line, TrustIpcServer.UndenyCommandType),
                 TrustIpcServer.RenameCommandType => await EvaluateRenameAsync(line),
+                TrustIpcServer.StatusCommandType => EvaluateStatusAsync(),
                 _ => throw new HelperPipeProtocolException(
                     $"信任命令连接上收到未知消息类型 {line.Message.Type},连接终止。"),
             };
@@ -174,6 +176,36 @@ internal sealed class TrustCommandSession
         await ExecuteAsync(TrustIpcServer.RenameCommandType, fingerprint, async () => executor.Rename(fingerprint, displayName));
         _log.Warn($"[trust-ipc] 信任命令 rename:指纹 {fingerprint},改显示名为「{displayName}」;{Operator()}");
         return Ok();
+    }
+
+    /// <summary>
+    /// 执行 <c>status</c> 观察命令(M3A-T12 R17):mesh 子系统状态(T5,Degraded 带降级原因)与「会话进行中」布尔,
+    /// 以 <c>{"type":"status-result","state":…,"reason":…,"sessionActive":…}</c> 应答。只读命令,不改任何状态;
+    /// 审计记 Info(区别于变更类命令的 Warn——托盘按数秒级节奏轮询本命令,Warn 会把服务日志刷成噪音,
+    /// 而状态观察无安全裁决可追溯,授权争议审计只针对变更类命令)。
+    /// </summary>
+    private HelperControlMessage EvaluateStatusAsync()
+    {
+        if (_executor is not { } executor)
+        {
+            _log.Warn($"[trust-ipc] 信任命令 status:失败:{NotConfiguredMessage};{Operator()}");
+            return Error(NotConfiguredMessage);
+        }
+
+        var report = executor.Status();
+        _log.Info(
+            $"[trust-ipc] 信任命令 status:mesh {report.MeshState?.ToString() ?? "未接线"}," +
+            $"会话中={(report.SessionActive ? "是" : "否")};{Operator()}");
+        return new HelperControlMessage
+        {
+            Type = TrustIpcServer.StatusResultMessageType,
+            Body = JsonSerializer.SerializeToElement(new
+            {
+                state = report.MeshState?.ToString(), // null = mesh 运行时未接线(测试缝),消费方按未知呈现
+                reason = report.Reason,
+                sessionActive = report.SessionActive,
+            }),
+        };
     }
 
     /// <summary>执行带结果的命令并落「失败」审计;语义错误(未知指纹 / 非法格式 / 写盘失败)转成 error 应答,其余异常上抛(fail-closed)。</summary>
