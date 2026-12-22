@@ -25,9 +25,10 @@ public sealed class ServiceStartupException(int exitCode, string message) : Exce
 /// <summary>
 /// 被控端服务进程的组合根(M3-T13):<see cref="Build"/> 是控制台 / 服务两形态的唯一装配入口
 /// (M2-T7 顶层语句逐字迁移,控制台形态行为不变)。装配内容:身份(R19 首来者,GetOrCreate)→ 信任列表
-/// (fail-closed)→ mesh runtime → 会话服务端 → 信任询问管道与协调器。两形态唯一差异:
-/// 日志落点(服务形态强制 <see cref="FileConsoleLoggerProvider"/> → service.log;控制台形态 = 现状控制台)
-/// 与询问通道兜底(T6 <c>HasConsole</c>:服务形态无控制台,询问兜底立即拒绝)。
+/// (fail-closed)→ mesh runtime → 会话服务端 → 信任询问管道与协调器。两形态差异是两个解耦的旋钮:
+/// 日志落点(<c>logFilePath</c>:服务形态 = <see cref="FileConsoleLoggerProvider"/> → service.log,
+/// 控制台形态 = 现状控制台,不受运行时有无控制台窗口影响)与询问通道兜底(T6 <c>HasConsole</c>:
+/// 服务形态无控制台,询问兜底立即拒绝)。
 /// <para>启动类故障以 <see cref="ServiceStartupException"/> 上抛(消息与退出码两形态同一口径);装配半成品
 /// 随之收拢,不留孤儿监听 / 管道。</para>
 /// </summary>
@@ -38,10 +39,12 @@ public static class ServiceComposition
     public static string DefaultServiceLogPath { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Qingniao", "logs", "service.log");
 
-    /// <summary>按形态组装:控制台形态(hasConsole=true)= 现状(控制台日志 + DetectHasConsole 兜底);
-    /// 服务形态(hasConsole=false)= 强制文件日志 + 兜底即拒。信任管道用生产名。</summary>
-    public static ServiceApp Build(ServiceLaunchOptions launch, bool hasConsole) =>
-        Build(launch, hasConsole, TrustIpcServer.PipeName, hasConsole ? null : DefaultServiceLogPath);
+    /// <summary>按形态组装(审查修复 #1:两个旋钮解耦——<paramref name="hasConsole"/> 仅喂询问通道兜底
+    /// (T6;控制台形态 = <c>DetectHasConsole()</c>,服务形态 = false);日志落点由 <paramref name="logFilePath"/>
+    /// 独立决定:null = 控制台形态现状(stdout/stderr 原样直写,无控制台窗口的运行亦不落文件),
+    /// 服务形态由宿主传 <see cref="DefaultServiceLogPath"/>)。信任管道用生产名。</summary>
+    public static ServiceApp Build(ServiceLaunchOptions launch, bool hasConsole, string? logFilePath) =>
+        Build(launch, hasConsole, TrustIpcServer.PipeName, logFilePath);
 
     /// <summary>完整组装(测试缝:信任管道名与日志落点可注入,生产一律走上一重载)。装配半成品随启动类故障收拢。</summary>
     internal static ServiceApp Build(ServiceLaunchOptions launch, bool hasConsole, string trustPipeName, string? logFilePath = null)
@@ -110,9 +113,11 @@ public static class ServiceComposition
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Qingniao", "logs");
         var log = Log.ForComponent("service", logFilePath);
 
-        // 横幅落点:控制台形态 = 既有 Console / Console.Error(逐字节一致);服务形态无控制台,横幅全部转日志。
-        Action<string> writeLine = hasConsole ? static line => Console.WriteLine(line) : line => log.Info(line);
-        Action<string> writeError = hasConsole ? static line => Console.Error.WriteLine(line) : line => log.Warn(line);
+        // 横幅落点只随日志落点走(审查修复 #1:与 HasConsole 解耦):logFilePath = null 即控制台形态现状
+        // (Console / Console.Error 原样直写,逐字节一致——无控制台窗口的控制台形态不落文件日志);
+        // 服务形态(logFilePath = service.log)横幅全部转日志。
+        Action<string> writeLine = logFilePath is null ? static line => Console.WriteLine(line) : line => log.Info(line);
+        Action<string> writeError = logFilePath is null ? static line => Console.Error.WriteLine(line) : line => log.Warn(line);
 
         // M3A-T2:助手日志目录对交互用户放开写权限(WTS 服务形态的助手以交互用户身份自行创建/追加
         // helper-<date>.log,写入失败静默不报错——见 HelperLogRedirect 与 AclFile 类注释;身份目录的受限

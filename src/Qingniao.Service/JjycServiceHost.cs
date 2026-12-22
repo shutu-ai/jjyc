@@ -70,7 +70,17 @@ public sealed class JjycServiceHost : ServiceBase
         }
 
         using var host = new JjycServiceHost(launch);
-        ServiceBase.Run(host);
+        try
+        {
+            ServiceBase.Run(host);
+        }
+        catch (ServiceStartupException)
+        {
+            // 审查修复 #2:OnStart 组合失败时宿主已设 ExitCode 并落事件日志,SCM 已按 STOPPED+退出码上报
+            // 启动失败——吞掉 ServiceBase.Run 对 OnStart 异常的 rethrow,进程按 host.ExitCode 干净退出
+            // (不得以未处理异常 0xE0434352 / WER 噪音收场,退出码语义见类注释)
+        }
+
         return host.ExitCode;
     }
 
@@ -95,23 +105,36 @@ public sealed class JjycServiceHost : ServiceBase
         _observer = ObserveAsync(runTask);
     }
 
-    /// <summary>SCM OnStop:取消生命周期令牌并等待既有优雅收尾(活动会话 shutdown;T1 握手超时 / T5 幂等停止照旧)。</summary>
+    /// <summary>SCM OnStop:取消生命周期令牌并等待既有优雅收尾(活动会话 shutdown;T1 握手超时 / T5 幂等停止照旧)。
+    /// 等待超时则对 mesh 补一记有界兜底停止(审查修复 #3:yggdrasil 宿主无 kill-on-job,RunAsync 卡在协调器收尾
+    /// 而未到 Runtime.StopAsync 时,进程退出会让 ygg 存活持 TUN/admin 口)。</summary>
     protected override void OnStop()
     {
         try
         {
             TryRequestAdditionalStopTime(); // SCM 正规通道:为优雅收尾申请预算
             _cts?.Cancel();
-            if (_observer is not null && !_observer.Wait(DefaultStopBudget))
+            try
             {
-                WriteHostError(
-                    $"[qng] 服务未在 {DefaultStopBudget.TotalSeconds:0} 秒内完成优雅收尾(活动会话 / 助手可能仍在退出);" +
-                    "交由 SCM 按其预算处置。");
+                if (_observer is not null && !_observer.Wait(DefaultStopBudget))
+                {
+                    WriteHostError(
+                        $"[qng] 服务未在 {DefaultStopBudget.TotalSeconds:0} 秒内完成优雅收尾(活动会话 / 助手可能仍在退出);" +
+                        "交由 SCM 按其预算处置。");
+                    TryStopMeshBestEffort();
+                }
+            }
+            catch (AggregateException ex)
+            {
+                // 观察者收尾自身故障(资源释放路径带出):如实记录并对 mesh 兜底补刀,不阻断 OnStop
+                // (与 #2 同旨:停止路径不得以未处理异常收场);退出码仍走优雅停止语义
+                WriteHostError($"[qng] 服务停止收尾任务异常结束: {ex.GetBaseException().Message}");
+                TryStopMeshBestEffort();
             }
         }
         finally
         {
-            ExitCode = 0; // 优雅停止语义;收尾超时如实告警,处置权在 SCM 预算
+            ExitCode = 0; // 优雅停止语义;收尾超时 / 兜底失败均如实告警,处置权在 SCM 预算
         }
     }
 
@@ -165,7 +188,30 @@ public sealed class JjycServiceHost : ServiceBase
     private static string? ResolveOptional(string? path) => path is null ? null : ResolveAgainstBase(path);
 
     private static ServiceApp DefaultBuild(ServiceLaunchOptions launch) =>
-        ServiceComposition.Build(launch, hasConsole: false);
+        ServiceComposition.Build(launch, hasConsole: false, ServiceComposition.DefaultServiceLogPath);
+
+    /// <summary>停止超时后的 mesh 兜底停止预算(ygg 杀进程 ≤5s + 重试收束余量;T17 校准)。</summary>
+    private static readonly TimeSpan MeshStopBestEffortBudget = TimeSpan.FromSeconds(10);
+
+    /// <summary>停止超时后的兜底(审查修复 #3):补一记有界的 <see cref="MeshRuntime.StopAsync"/>——幂等且
+    /// 状态锁守护,与 RunAsync 迟到的重复停止互无害;仍失败只记错误,不阻断 OnStop 返回。</summary>
+    private void TryStopMeshBestEffort()
+    {
+        var app = _app;
+        if (app is null)
+        {
+            return;
+        }
+
+        try
+        {
+            app.Runtime.StopAsync().Wait(MeshStopBestEffortBudget);
+        }
+        catch (Exception ex)
+        {
+            WriteHostError($"[qng] 停止超时后的 mesh 兜底停止失败(ygg 可能存活至进程退出): {ex.Message}");
+        }
+    }
 
     /// <summary>为优雅收尾向 SCM 正规申请预算;SCM 语境之外(如测试直调)不可用,忽略即可(预算仅剩本地等待)。</summary>
     private void TryRequestAdditionalStopTime()

@@ -12,9 +12,9 @@ namespace Qingniao.Service;
 
 /// <summary>
 /// 组合根产物(M3-T13):控制台 / 服务两形态共用的被控端聚合——mesh runtime、会话服务端、协调器、
-/// 信任询问与信任管道、状态聚合(启动 / 就绪 / 状态跃迁横幅经统一落点输出)。两形态唯一差异在构造期决定:
-/// 日志落点(服务形态强制 <see cref="FileConsoleLoggerProvider"/> 落 service.log,控制台形态 = 现状控制台)
-/// 与询问通道兜底(T6 <c>HasConsole</c>)。
+/// 信任询问与信任管道、状态聚合(启动 / 就绪 / 状态跃迁横幅经统一落点输出)。两形态差异是两个解耦的旋钮,
+/// 在构造期给定:日志落点(<c>logFilePath</c> — 服务形态落 service.log 且横幅全部转日志;null = 控制台形态
+/// 现状)与询问通道兜底(T6 <c>HasConsole</c>,与落点互不影响)。
 /// <para><see cref="RunAsync"/> 是全生命周期:启动横幅 → mesh 启动(慢的 ygg 等待为异步,SCM 30s 内可先报
 /// RUNNING,T5 降级保证 ygg 起不来不阻塞)→ 就绪横幅 → 会话调度 + 周期扫描并行(任一致命故障 fail-closed
 /// 整体停止)→ 取消后优雅收尾(活动会话以 shutdown 结束),返回进程退出码。横幅落点在服务形态为服务日志

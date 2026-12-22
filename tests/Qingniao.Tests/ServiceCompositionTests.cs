@@ -187,6 +187,29 @@ public class ServiceCompositionTests
         Assert.Null(options.ListenAddress);
     }
 
+    /// <summary>(审查修复 #1):控制台形态的日志落点只由 <c>logFilePath</c> 决定,与 HasConsole 运行时探针解耦——
+    /// 无控制台窗口的控制台形态(Live 挂具 CreateNoWindow + 重定向管道、任务计划非交互)保持现状:stdout/stderr
+    /// 原样直写(无日志格式前缀、不落 service.log、不吃 QNG_LOG_LEVEL 过滤),HasConsole 仅喂 TrustBroker。</summary>
+    [Fact]
+    public async Task ConsoleForm_HasConsoleProbeFalse_LogDestinationStillConsole()
+    {
+        using var env = ServiceFormTestEnv.Create();
+        using var console = ConsoleCapture.Begin();
+        await using var app = ServiceComposition.Build(env.Launch(), hasConsole: false, env.PipeName, logFilePath: null);
+
+        Assert.Null(app.LogFilePath); // 落点仍 = 控制台(现状),不写 service.log
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel(); // 预取消:RunAsync 只走横幅与启动档,输出全部经控制台落点(ygg 缺失 → Degraded 横幅)
+        await app.RunAsync(cts.Token).WaitAsync(Short);
+
+        var text = console.Text;
+        Assert.Contains("[qng] WARN: AllowedPublicKeys", text); // 裸网 WARN 原样直写 stderr(无 [WARN] 包装)
+        Assert.DoesNotContain("[INFO]", text); // 无文件日志 provider 的「时间 [级别] [组件]」格式
+        Assert.DoesNotContain("[WARN]", text);
+        Assert.Equal(string.Empty, env.ReadLog()); // 控制台形态不落 service.log(现状)
+    }
+
     // ---------------------------------------------------------------- 启动类故障:退出码与控制台消息同口径
 
     /// <summary>配置文件存在但 JSON 非法 → 启动类故障:退出码 2,消息与控制台形态逐字一致(「错误: …」带路径)。</summary>

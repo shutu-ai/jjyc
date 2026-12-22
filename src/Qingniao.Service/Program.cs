@@ -30,7 +30,8 @@ if (launch.RunAsService)
     return JjycServiceHost.Run(launch);
 }
 
-// 控制台形态(dev / Live):与服务形态唯一差异 = 日志落点与询问通道兜底(T6 HasConsole),见 ServiceComposition.Build。
+// 控制台形态(dev / Live):日志落点 = 现状(logFilePath: null → stdout/stderr 原样直写,与有无控制台窗口
+// 无关——审查修复 #1);HasConsole 探针仅喂询问通道兜底(T6)。见 ServiceComposition.Build。
 using var cts = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) =>
 {
@@ -41,7 +42,7 @@ Console.CancelKeyPress += (_, e) =>
 ServiceApp app;
 try
 {
-    app = ServiceComposition.Build(launch, TrustBroker.DetectHasConsole());
+    app = ServiceComposition.Build(launch, TrustBroker.DetectHasConsole(), logFilePath: null);
 }
 catch (ServiceStartupException ex)
 {
