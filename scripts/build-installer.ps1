@@ -27,6 +27,20 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# 失败收口(审查修复 #5):Write-Error 在 ErrorActionPreference=Stop 下接 exit 属死代码(异常先抛出,
+# exit 永不执行,既定退出码传不出去);这里 Write-Host + exit,让退出码真正传出(调用方/CI 可判)
+function Stop-Build {
+    param([string]$Message, [int]$Code = 1)
+    Write-Host "错误: $Message"
+    exit $Code
+}
+
+# 版本形态闸(审查修复 #6):版本号既进程序集版本也进 OutputBaseFilename / 产物文件名,
+# 禁 / : 空格等会破坏路径或命令行的字符(允许 semver-ish:1.2.3 / 1.2.3-beta.1 / 1.2.3+meta)
+if ($Version -notmatch '^[0-9]+(\.[0-9]+){0,3}([-+][A-Za-z0-9.\-]+)?$') {
+    Stop-Build "-Version '$Version' 不是可入文件名的版本形态(期望 1.2.3 / 1.2.3-beta / 1.2.3+meta)。"
+}
+
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $OutRoot = Join-Path $RepoRoot 'artifacts\installer'
 $PublishService = Join-Path $OutRoot 'publish\service'
@@ -38,8 +52,7 @@ function Invoke-Checked {
     Write-Host "==> $Step"
     & $FilePath @Arguments
     if ($LASTEXITCODE -ne 0) {
-        Write-Error "$Step 失败(exit=$LASTEXITCODE)。"
-        exit $LASTEXITCODE
+        Stop-Build "$Step 失败(exit=$LASTEXITCODE)。" $LASTEXITCODE
     }
 }
 
@@ -55,8 +68,7 @@ function Get-Iscc {
         ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
     )
     if (-not $candidates) {
-        Write-Error '找不到 ISCC.exe(Inno Setup 6)。请先安装(如 winget install --id JRSoftware.InnoSetup -e)或用 -IsccPath 指定。'
-        exit 1
+        Stop-Build '找不到 ISCC.exe(Inno Setup 6)。请先安装(如 winget install --id JRSoftware.InnoSetup -e)或用 -IsccPath 指定。'
     }
     return (Resolve-Path -LiteralPath $candidates[0]).Path
 }
@@ -89,8 +101,7 @@ $required = @(
 )
 foreach ($file in $required) {
     if (-not (Test-Path -LiteralPath $file)) {
-        Write-Error "publish 输出缺少 $file —— 拒绝打包(残包)。"
-        exit 1
+        Stop-Build "publish 输出缺少 $file —— 拒绝打包(残包)。"
     }
 }
 Write-Host 'publish 三件套齐全:Qingniao.Service.exe / Qingniao.SessionHelper.exe(同目录)/ Qingniao.Viewer.exe'
@@ -111,8 +122,7 @@ Invoke-Checked $iscc @(
 # ---- 5:产物留证 ----
 $setupExe = Join-Path $OutRoot ("jjyc-setup-{0}.exe" -f $Version)
 if (-not (Test-Path -LiteralPath $setupExe)) {
-    Write-Error "未找到产物 $setupExe(ISCC 输出名与预期不符)。"
-    exit 1
+    Stop-Build "未找到产物 $setupExe(ISCC 输出名与预期不符)。"
 }
 # SHA256 走 .NET API(不依赖 Get-FileHash——部分宿主的 Windows PowerShell 版本较老)
 $sha256 = [System.Security.Cryptography.SHA256]::Create()
