@@ -90,17 +90,20 @@ if ($state -ne 'NOT_INSTALLED') {
 # binPath 值 = "\"<ExePath>\" --service":外层引号把「路径 + 开关」括成一个值,内层 \" 是字面引号——
 # 含空格的安装路径不会散架。含引号 / 空格的值全部经环境变量传给 cmd(实测 PS 5.1 与 pwsh 7 下 argv 均正确:
 # PS 5.1 的数组传参会拆散该值,pwsh 7 的 --% 会重排引号,cmd %VAR% 文本展开是两版皆准的通道)。
+# sc.exe 一律用绝对路径(M3A 终审 F3):cmd 按当前目录优先解析裸名,提权安装时若有同名植入件
+# 会被执行——%QNG_SC% = %SystemRoot%\System32\sc.exe,杜绝该面。
+$env:QNG_SC = Join-Path $env:SystemRoot 'System32\sc.exe'
 $env:QNG_SVC = $ServiceName
 $env:QNG_BINP = '"\"{0}\" --service"' -f $ExePath
 $env:QNG_START = if ($DelayedAutoStart) { 'delayed-auto' } else { 'auto' }
-cmd.exe /s /c 'sc.exe create %QNG_SVC% binPath= %QNG_BINP% start= %QNG_START%'
+cmd.exe /s /c '%QNG_SC% create %QNG_SVC% binPath= %QNG_BINP% start= %QNG_START%'
 if ($LASTEXITCODE -ne 0) {
     Write-Error "sc create 失败(rc=$LASTEXITCODE)。"
     exit 1
 }
 
 # ---- 失败自动重启(裁定口径):10 秒后重启,失败计数按日(86400s)重置 ----
-cmd.exe /s /c 'sc.exe failure %QNG_SVC% reset= 86400 actions= restart/10000'
+cmd.exe /s /c '%QNG_SC% failure %QNG_SVC% reset= 86400 actions= restart/10000'
 if ($LASTEXITCODE -ne 0) {
     Write-Error "sc failure 失败(rc=$LASTEXITCODE)。"
     exit 1
@@ -108,7 +111,7 @@ if ($LASTEXITCODE -ne 0) {
 
 # ---- 描述 ----
 $env:QNG_DESC = $Description
-cmd.exe /s /c 'sc.exe description %QNG_SVC% "%QNG_DESC%"'
+cmd.exe /s /c '%QNG_SC% description %QNG_SVC% "%QNG_DESC%"'
 if ($LASTEXITCODE -ne 0) {
     Write-Error "sc description 失败(rc=$LASTEXITCODE)。"
     exit 1
@@ -116,7 +119,7 @@ if ($LASTEXITCODE -ne 0) {
 
 # ---- 显示名 + 落账证据(供操作者 / runbook 核对) ----
 $env:QNG_DISP = $DisplayName
-cmd.exe /s /c 'sc.exe config %QNG_SVC% DisplayName= "%QNG_DISP%"'
+cmd.exe /s /c '%QNG_SC% config %QNG_SVC% DisplayName= "%QNG_DISP%"'
 if ($LASTEXITCODE -ne 0) {
     Write-Error "sc config DisplayName 失败(rc=$LASTEXITCODE)。"
     exit 1

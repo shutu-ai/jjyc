@@ -132,6 +132,11 @@ public sealed class TrustIpcServer : IAsyncDisposable
     /// <summary>测试注入的固定应答主体集合(跳过解析与变更日志);生产为 null。</summary>
     private readonly IReadOnlyList<SecurityIdentifier>? _fixedAllowedAnswererSids;
 
+    /// <summary>应答主体解析覆盖缝(测试注入;生产恒 null):非 null 时每轮解析改为调用它——
+    /// 可注入「抛出未预期异常」的解析行为,验证常驻循环对核验前处理段异常的容错(F1 修复回归)。
+    /// 构造后、首个客户端连上之前设置即无竞态(解析只发生在等连接成功之后)。</summary>
+    internal Func<(IReadOnlyList<SecurityIdentifier> Answerers, string Source)>? AnswererResolutionOverride { get; set; }
+
     /// <summary>信任管理命令的执行缝(命令面语义;M3A-T7)。null = 未接线:命令一律 error 应答。</summary>
     private volatile ITrustCommandExecutor? _commands;
 
@@ -341,8 +346,10 @@ public sealed class TrustIpcServer : IAsyncDisposable
     /// <summary>
     /// 常驻接受循环(唯一生产者):建实例 → 等连接 → 解析应答主体 → 核验 → <b>补位监听 + 首帧意图嗅探</b>(M3A-T7:
     /// 命令会话 / 询问挂机分辨)→ 交付 → 立即重建。管道名自启动到释放始终有活动实例注册(询问在途时交付中的连接
-    /// 占一个名额、命令会话同理、重建中的失败退避不使名字注销),提示间隙不留空窗。任何一轮失败(实例名额暂时占满、
-    /// 监听故障等)都退避重试,<b>循环永不退出</b>,只以取消收场。
+    /// 占一个名额、命令会话同理、重建中的失败退避不使名字注销),提示间隙不留空窗。<b>整轮主体(含核验后的
+    /// 处理段——解析 / 核验 / 嗅探 / 交付)都在同一 try/catch 内</b>(M3A 终审 F1):任何一轮任何一段的未预期异常
+    /// (实例名额暂时占满、监听故障、解析缝抛出等)都就地收拢实例与在手的连接、退避重试,<b>循环永不退出</b>,
+    /// 只以取消收场。
     /// </summary>
     private async Task RunAcceptLoopAsync()
     {
@@ -351,6 +358,8 @@ public sealed class TrustIpcServer : IAsyncDisposable
         while (!lifetime.IsCancellationRequested)
         {
             NamedPipeServerStream? pipe = null;
+            HelperConnection? connection = null;
+            var pastListen = false; // 本轮已过「等连接」:异常落在核验后的处理段(诊断措辞区分两段)
             try
             {
                 lock (_gate)
@@ -363,19 +372,56 @@ public sealed class TrustIpcServer : IAsyncDisposable
 
                 streakLogged = false;
                 await pipe.WaitForConnectionAsync(lifetime);
+                pastListen = true;
+
+                var answerers = ResolveAnswerersForNow(out _); // 每连接解析(变更 / 为空才记 Warn)
+                if (!HelperPipeSecurity.TryVerifyTrustClient(pipe.SafePipeHandle, answerers, out var identity, out var rejection))
+                {
+                    Interlocked.Increment(ref _rejectedClientCount);
+                    _log.Warn($"[trust-ipc] {rejection}(管道 {_pipeName})");
+                    DisposeQuietly(pipe);
+                    pipe = null;
+                    continue; // 立即重建:管道名不留空窗,真托盘仍可连上
+                }
+
+                connection = new HelperConnection(pipe, identity, _pipeName);
+                pipe = null; // 所有权随连接移交(交付 / 竞态自弃 / 调用方用毕释放,各自负责关闭)
+                _log.Info($"[trust-ipc] 托盘客户端已连上管道 {_pipeName}(pid={identity.ProcessId},用户 {identity.UserSid.Value})");
+
+                // M3A-T7 命令面多路复用:先补位监听实例(嗅探窗内名字仍常驻),再嗅探首帧分辨意图(命令会话 / 询问挂机)
+                RebuildListenerQuietly();
+                var (intent, firstFrame) = await SniffAttachIntentAsync(connection);
+                if (intent == AttachIntent.Rejected)
+                    continue; // 连接已就地终止:立即重建,管道名不留空窗
+                if (intent == AttachIntent.Command)
+                {
+                    TrackAndRunCommandSession(connection, firstFrame!, identity);
+                    connection = null; // 所有权随命令会话移交(会话自释放)
+                    continue; // 命令连接不入槽:不参与询问交付,循环顶端随即重建监听
+                }
+
+                await ParkAsync(connection); // 询问挂机(容量 1,最新者胜)后随即回到循环顶端重建监听:间隙仍无空窗
+                connection = null; // 已入槽或释放竞态自弃:所有权已交出
             }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested || Volatile.Read(ref _disposed))
             {
                 DisposeQuietly(pipe); // 释放竞态:实例就地关闭,循环退出
+                if (connection is not null)
+                    await connection.DisposeAsync(); // 在手连接(如嗅探被释放取消打断)就地关闭,不留孤儿
                 return;
             }
             catch (Exception exception) when (exception is not OutOfMemoryException)
             {
-                // 创建失败(询问在途期间名额占满——预期性)或监听/等待故障:实例就地关闭,退避重建,不留半开实例
+                // 创建失败(询问在途期间名额占满——预期性)、监听/等待故障,或核验后处理段的任何未预期异常
+                // (F1:解析 / 核验 / 嗅探 / 交付一律不逃出循环):实例与在手的连接就地关闭,退避重建,不留半成品
                 DisposeQuietly(pipe);
+                if (connection is not null)
+                    await connection.DisposeAsync();
                 if (!streakLogged)
                 {
-                    _log.Warn($"[trust-ipc] 监听一轮失败({exception.GetType().Name}:{exception.Message}),退避重建(管道 {_pipeName})。");
+                    _log.Warn(pastListen
+                        ? $"[trust-ipc] 处理一轮连接失败({exception.GetType().Name}:{exception.Message}),退避重建(管道 {_pipeName})。"
+                        : $"[trust-ipc] 监听一轮失败({exception.GetType().Name}:{exception.Message}),退避重建(管道 {_pipeName})。");
                     streakLogged = true;
                 }
 
@@ -390,32 +436,6 @@ public sealed class TrustIpcServer : IAsyncDisposable
 
                 continue;
             }
-
-            var answerers = ResolveAnswerersForNow(out _); // 每连接解析(变更 / 为空才记 Warn)
-            if (!HelperPipeSecurity.TryVerifyTrustClient(pipe.SafePipeHandle, answerers, out var identity, out var rejection))
-            {
-                Interlocked.Increment(ref _rejectedClientCount);
-                _log.Warn($"[trust-ipc] {rejection}(管道 {_pipeName})");
-                DisposeQuietly(pipe);
-                continue; // 立即重建:管道名不留空窗,真托盘仍可连上
-            }
-
-            var connection = new HelperConnection(pipe, identity, _pipeName);
-            pipe = null; // 所有权随连接移交(交付 / 竞态自弃 / 调用方用毕释放,各自负责关闭)
-            _log.Info($"[trust-ipc] 托盘客户端已连上管道 {_pipeName}(pid={identity.ProcessId},用户 {identity.UserSid.Value})");
-
-            // M3A-T7 命令面多路复用:先补位监听实例(嗅探窗内名字仍常驻),再嗅探首帧分辨意图(命令会话 / 询问挂机)
-            RebuildListenerQuietly();
-            var (intent, firstFrame) = await SniffAttachIntentAsync(connection);
-            if (intent == AttachIntent.Rejected)
-                continue; // 连接已就地终止:立即重建,管道名不留空窗
-            if (intent == AttachIntent.Command)
-            {
-                TrackAndRunCommandSession(connection, firstFrame!, identity);
-                continue; // 命令连接不入槽:不参与询问交付,循环顶端随即重建监听
-            }
-
-            await ParkAsync(connection); // 询问挂机(容量 1,最新者胜)后随即回到循环顶端重建监听:间隙仍无空窗
         }
     }
 
@@ -551,6 +571,13 @@ public sealed class TrustIpcServer : IAsyncDisposable
     /// 用户登录后无需重启即恢复应答能力)。解析结果仅在变更或为空时记 Warn,不逐条刷屏。</summary>
     private IReadOnlyList<SecurityIdentifier> ResolveAnswerersForNow(out string source)
     {
+        if (AnswererResolutionOverride is not null)
+        {
+            var (overrideAnswerers, overrideSource) = AnswererResolutionOverride();
+            source = overrideSource;
+            return overrideAnswerers;
+        }
+
         if (_fixedAllowedAnswererSids is not null)
         {
             source = "测试注入的固定集合";

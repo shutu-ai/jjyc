@@ -263,13 +263,32 @@ public sealed class ConnectPlanner
                 continue;
             }
 
-            // R2①:拨号缝交付的必须是已确立会话的客户端;实测指纹直接取自会话(握手为准入事实)
+            // R2①:拨号缝交付的必须是已确立会话的客户端;实测指纹直接取自会话(握手为准入事实)。
+            // 契约违背(缺指纹 / 未连接;终审 F4)时先安静释放已拨到的客户端再抛,不泄漏已确立的会话资源。
             ArgumentNullException.ThrowIfNull(client);
-            var fingerprint = client.RemoteFingerprint
-                ?? throw new InvalidOperationException($"候选 {candidate.EndPoint} 拨号确立但缺少对端指纹(拨号缝契约违背)。");
+            if (client.RemoteFingerprint is not { } fingerprint || !client.IsConnected)
+            {
+                await DisposeClientQuietlyAsync(client).ConfigureAwait(false);
+                throw new InvalidOperationException(
+                    $"候选 {candidate.EndPoint} 拨号确立但交付的客户端缺少对端指纹或未连接(拨号缝契约违背)。");
+            }
+
             return new PlanOutcome.Reached(new DialResult(candidate.EndPoint, candidate.Path, fingerprint, watch.Elapsed, client));
         }
 
         return new PlanOutcome.Unreachable(attempts);
+    }
+
+    /// <summary>契约违背路径的收尾(终审 F4):安静释放已拨到的客户端,释放失败不掩盖契约违背的原异常。</summary>
+    private static async Task DisposeClientQuietlyAsync(ViewClient client)
+    {
+        try
+        {
+            await client.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            // 安静收尾:目标状态(客户端已释放)一致即可
+        }
     }
 }

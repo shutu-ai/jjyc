@@ -39,8 +39,8 @@ internal static class TrayStateResolver
 }
 
 /// <summary>托盘宿主的四个菜单动作(宿主装配注入;托盘只管图标 / 菜单 / 状态呈现)。</summary>
-/// <param name="OpenDeviceList">打开设备列表(M3A-T11 交付;当前为占位说明窗)。</param>
-/// <param name="OpenTrustManager">打开信任管理(M3A-T12 交付;当前为占位说明窗)。</param>
+/// <param name="OpenDeviceList">打开设备列表(M3A-T11 交付真窗:设备目录主窗 MainWindow,GuiHost 接线)。</param>
+/// <param name="OpenTrustManager">打开信任管理(M3A-T12 交付真窗:TrustManagerWindow,受信 / 拉黑两列与撤销 / 解除拉黑 / 改名,GuiHost 接线)。</param>
 /// <param name="ShowAbout">关于(本机指纹展示)。</param>
 /// <param name="ExitRequested">退出(只关 GUI,不停服务)。</param>
 internal sealed record TrayHostActions(Action OpenDeviceList, Action OpenTrustManager, Action ShowAbout, Action ExitRequested);

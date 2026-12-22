@@ -106,11 +106,13 @@ public static class ServiceComposition
         }
 
         var helperExePath = launch.HelperExePath ?? Path.Combine(AppContext.BaseDirectory, "Qingniao.SessionHelper.exe");
-        // M3A-T1:助手 stdout/stderr 落盘 %ProgramData%\Qingniao\logs\helper-<date>.log(每次拉起求值一次,按拉起日轮替,
+        // M3A-T1:助手 stdout/stderr 落盘 %ProgramData%\Qingniao\logs\helper\helper-<date>.log(每次拉起求值一次,按拉起日轮替,
         // 追加写;打开失败自动降级为不重定向,不阻断会话);助手进程挂入 KILL_ON_JOB_CLOSE 的 Job object——
         // 服务进程死亡时 OS 关闭其全部句柄,孤儿助手被 OS 兜底回收,不依赖服务自身的清理逻辑。
+        // M3A 终审 F2:落点收进专用的 logs\helper\ 子目录——父级 logs 目录承载 service.log(信任审批 /
+        // 撤销的审计日志),对交互用户不放开任何条目,否则交互用户可删 / 截断审计日志。
         var helperLogDirectory = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Qingniao", "logs");
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Qingniao", "logs", "helper");
         var log = Log.ForComponent("service", logFilePath);
 
         // 横幅落点只随日志落点走(审查修复 #1:与 HasConsole 解耦):logFilePath = null 即控制台形态现状
@@ -119,9 +121,10 @@ public static class ServiceComposition
         Action<string> writeLine = logFilePath is null ? static line => Console.WriteLine(line) : line => log.Info(line);
         Action<string> writeError = logFilePath is null ? static line => Console.Error.WriteLine(line) : line => log.Warn(line);
 
-        // M3A-T2:助手日志目录对交互用户放开写权限(WTS 服务形态的助手以交互用户身份自行创建/追加
+        // M3A-T2:助手日志专用子目录对交互用户放开写权限(WTS 服务形态的助手以交互用户身份自行创建/追加
         // helper-<date>.log,写入失败静默不报错——见 HelperLogRedirect 与 AclFile 类注释;身份目录的受限
-        // ACL 不含该主体,不在此放开则助手日志会静默写不进去)。失败只 Warn:日志故障不打断业务。
+        // ACL 不含该主体,不在此放开则助手日志会静默写不进去)。放开只到该专用子目录(F2),父级 logs 不在列。
+        // 失败只 Warn:日志故障不打断业务。
         if (!AclFile.EnsureHelperLogsDirectory(helperLogDirectory))
             log.Warn($"[qng] 助手日志目录创建或挂 ACL 失败,助手日志可能无法落盘:{helperLogDirectory}");
 

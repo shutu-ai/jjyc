@@ -479,6 +479,24 @@ public class QuicCarrierTests
     // ---------------------------------------------------------------- (M3A-T8)发起方免预置指纹(真实回环 QUIC)
 
     /// <summary>
+    /// M3A 终审 F6:发起方校验模式恰给其一在本入口即复查——<c>with</c> 表达式造出的错配形态
+    /// (二者同时给出 / 都不给)在任何 I/O(QUIC 连接、流建立)之前同步抛 ArgumentException。
+    /// </summary>
+    [Fact]
+    public async Task ConnectAsync_OptionsOverload_RejectsMisconfiguredMode_BeforeAnyIo()
+    {
+        var identity = NoiseTestSupport.NewIdentity();
+        var both = new NoiseInitiatorOptions(identity.Fingerprint, null) with { VerifyFingerprint = _ => true };
+        var neither = new NoiseInitiatorOptions(identity.Fingerprint, null) with { ExpectedFingerprint = null };
+
+        // 错配在入口同步抛(连接任何 I/O 之前);ThrowsAsync 按 xUnit 纪律 await(异常实际同步发生)
+        await Assert.ThrowsAsync<ArgumentException>(() => QuicSessionClient.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, 49150), identity, both, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(() => QuicSessionClient.ConnectAsync(
+            new IPEndPoint(IPAddress.Loopback, 49150), identity, neither, CancellationToken.None));
+    }
+
+    /// <summary>
     /// (a) 发起方校验模式(verifier true):真实回环 QUIC 上,免预置指纹连接确立会话——verifier 恰收到被控端
     /// 实测指纹一次,会话可用(握手 + Hello 已走完),双方 RemoteFingerprint 各自一致。
     /// </summary>

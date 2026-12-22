@@ -276,6 +276,53 @@ public class TrustIpcTests : IDisposable
         Assert.Equal(0, server.RejectedClientCount); // 复核失败属连接终止,不计入连接时核验的拒绝数
     }
 
+    // ---------------------------------------------------------------- 常驻循环容错(M3A 终审 F1)
+
+    [Fact]
+    public async Task AcceptLoop_SurvivesAnswererResolutionThrow_PipeNameStaysServable()
+    {
+        // 核验后的处理段(应答主体解析,经覆盖缝注入)抛未预期异常:连接被就地关闭、循环退避重建,
+        // 绝不静默退出(F1)——管道名恢复常驻,后续客户端照常走完 解析 → 核验 → 嗅探挂机 → 交付。
+        var pipeName = NewPipeName();
+        var log = new CapturingLog();
+        await using var server = new TrustIpcServer(pipeName, [CurrentUserSid()], log);
+        var throwOnce = 1;
+        server.AnswererResolutionOverride = () =>
+        {
+            if (Interlocked.Exchange(ref throwOnce, 0) == 1)
+                throw new InvalidOperationException("应答主体解析缝首轮抛出(注入的未预期异常)。");
+            return ([CurrentUserSid()], "测试注入的固定集合");
+        };
+
+        // 首个客户端撞上抛异常的一轮:连接被服务端就地关闭(客户端读到断连),异常逐轮留痕诊断
+        await using var first = await HelperPipeTestClient.ConnectAsync(pipeName, Short);
+        await Assert.ThrowsAnyAsync<Exception>(() => first.ReadAsync(CancellationToken.None).WaitAsync(Short));
+
+        // 退避(500ms)后监听重建:带重试等名称恢复可连(取走/重建机制的退避级空窗,不永久)
+        HelperPipeTestClient? second = null;
+        var deadline = DateTime.UtcNow + Short;
+        while (second is null)
+        {
+            try
+            {
+                second = await HelperPipeTestClient.ConnectAsync(pipeName, TimeSpan.FromSeconds(2));
+            }
+            catch (Exception) when (DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(100);
+            }
+        }
+        Assert.NotNull(second);
+
+        var waiting = server.WaitForClientAsync(Short, CancellationToken.None);
+        await using var connection = await Within(waiting);
+        Assert.Equal(CurrentUserSid(), connection.ClientUserSid);
+        Assert.Equal(0, server.RejectedClientCount); // 异常路径不冒充身份核验拒绝(计数口径不变)
+        Assert.Contains(log.Warnings, line => line.Contains("处理一轮连接失败", StringComparison.Ordinal));
+        Assert.Contains(log.Warnings, line => line.Contains("InvalidOperationException", StringComparison.Ordinal));
+        await second.DisposeAsync();
+    }
+
     // ---------------------------------------------------------------- 协议形状
 
     [Fact]

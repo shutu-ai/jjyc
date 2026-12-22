@@ -393,6 +393,30 @@ public class ConnectPlannerTests
         await reached.Dial.Client.DisposeAsync();
     }
 
+    [Fact]
+    public async Task DialAsync_ContractViolationClient_DisposesItQuietlyAndThrows()
+    {
+        // 终审 F4:拨号缝交付缺实测指纹 / 未连接的客户端(契约违背,生产接线不可达、防御缝保险)——
+        // 规划器先安静释放已拨到的客户端再抛 InvalidOperationException,不泄漏会话资源,且不漂移到下一候选。
+        var dialer = new ScriptedDialer();
+        var decoder = new ScriptedDecoder();
+        var unconnected = ViewerTestSupport.CreateHeadlessClient(new FakeViewSession(), decoder, MillisecondClock.Create());
+        Assert.Null(unconnected.RemoteFingerprint); // 从未确立会话:实测指纹为空 = 契约违背形态
+        dialer.Enqueue(_ => Task.FromResult(unconnected));
+        var planner = new ConnectPlanner(dialer.Dial);
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => planner.DialAsync(
+            Device([V4(20)]),
+            NoiseTestSupport.NewIdentity(),
+            verifyFingerprint: null,
+            TimeSpan.FromSeconds(15),
+            CancellationToken.None));
+
+        Assert.Contains("契约违背", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(1, decoder.DisposeCount); // 已拨到的客户端被释放(无泄漏)
+        Assert.Single(dialer.Calls); // 安全失败:不漂移到下一候选
+    }
+
     // ---------------------------------------------------------------- 预算:耗尽与取消
 
     [Fact]

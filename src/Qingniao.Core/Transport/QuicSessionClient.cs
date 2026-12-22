@@ -37,6 +37,8 @@ public static class QuicSessionClient
     /// <see cref="NoiseInitiatorOptions.VerifyFingerprint"/>(免预置指纹:握手尾段以对端实测指纹调用回调,
     /// false = 握手失败并断链)。会话确立路径与精确钉扎形完全一致(握手 → 流建立 → Hello),仅校验点替换;
     /// 失败语义亦一致:任何失败都不产出可用会话(握手失败沿既有链关闭连接,无半成品)。
+    /// <para>恰给其一(<see cref="NoiseInitiatorOptions.ValidateExactlyOne"/>)在<b>本入口</b>即复查
+    /// (M3A 终审 F6):错配模式(<c>with</c> 表达式可造出)在任何 I/O——QUIC 连接与流建立——之前同步抛出。</para>
     /// </summary>
     public static Task<AuthenticatedSession> ConnectAsync(
         EndPoint remoteEndPoint,
@@ -47,6 +49,7 @@ public static class QuicSessionClient
         ArgumentNullException.ThrowIfNull(remoteEndPoint);
         ArgumentNullException.ThrowIfNull(identity);
         ArgumentNullException.ThrowIfNull(options);
+        NoiseInitiatorOptions.ValidateExactlyOne(options.ExpectedFingerprint, options.VerifyFingerprint); // 错配在任何 I/O 之前即拒(F6)
         return ConnectAsyncCore(ToIPEndPoint(remoteEndPoint), identity, options, cancellationToken);
     }
 

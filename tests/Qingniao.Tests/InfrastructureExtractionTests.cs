@@ -16,7 +16,8 @@ namespace Qingniao.Tests;
 /// 3) NodeIdentity 密钥 getter 返回副本(改写返回数组不影响实例内部);
 /// 4) GetOrCreate 读路径:文件 ACL 被改坏时 Warn 并纠正回受限 ACL(内容不动);
 /// 5) 助手日志目录特例 ACL:三主体 FullControl 之外授予 Interactive 组 Modify
-///    (WTS 服务形态的助手以交互用户身份自行创建/追加 helper-&lt;date&gt;.log 的前提)。
+///    (WTS 服务形态的助手以交互用户身份自行创建/追加 helper 子目录下 helper-&lt;date&gt;.log 的前提);
+///    M3A 终审 F2:放开只到专用 helper 子目录——父级 logs 目录(承载 service.log 审计日志)无交互用户条目。
 /// </summary>
 [SupportedOSPlatform("windows")] // ACL 状态断言为 Windows 专属 API(项目硬约束:Windows-only)
 public class InfrastructureExtractionTests
@@ -291,10 +292,13 @@ public class InfrastructureExtractionTests
 
     // 12. EnsureHelperLogsDirectory:缺失即建、已存在幂等重挂;ACL 禁继承,三主体 FullControl 之外
     //     恰一条 Interactive Modify(随继承覆盖其下文件);其下新建文件继承到这四条规则。
+    //     M3A 终审 F2:调用方传专用 helper 子目录(logs\helper\)——父级 logs 目录(service.log 审计日志
+    //     所在)不得被授予任何交互用户条目,特例只到子目录为止。
     [Fact]
     public void AclFile_EnsureHelperLogsDirectory_GrantsInteractiveModify_AndFilesInherit()
     {
-        var dir = Path.Combine(CreateTempDir(), "logs");
+        var logsDirectory = Path.Combine(CreateTempDir(), "logs");
+        var dir = Path.Combine(logsDirectory, "helper"); // F2:专用的 helper 子目录
 
         AclFile.EnsureHelperLogsDirectory(dir);
         AclFile.EnsureHelperLogsDirectory(dir); // 幂等重挂
@@ -312,6 +316,16 @@ public class InfrastructureExtractionTests
         Assert.Equal(interactive, modify.IdentityReference.Value);
         Assert.Equal(InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, modify.InheritanceFlags);
 
+        // F2:父级 logs 目录 = 纯受限 ACL(禁继承,恰三主体 FullControl)——交互用户无任何条目;
+        // 叶子创建不外溢安全描述符到父级,且已存在父级的旧版 Interactive 条目被幂等重挂清除
+        var logsSecurity = new DirectoryInfo(logsDirectory).GetAccessControl();
+        Assert.True(logsSecurity.AreAccessRulesProtected);
+        var logsRules = ExplicitRules(logsSecurity);
+        Assert.DoesNotContain(
+            logsRules,
+            rule => rule.IdentityReference.Value == interactive);
+        AssertFullControlIdentities(logsRules); // 三主体齐备且全为 FullControl(= 无其他任何主体/权限)
+
         var logFilePath = Path.Combine(dir, "helper-2026-12-21.log");
         File.WriteAllText(logFilePath, "line\n");
         var fileRules = AllRules(new FileInfo(logFilePath).GetAccessControl());
@@ -321,7 +335,7 @@ public class InfrastructureExtractionTests
             rule.FileSystemRights == (FileSystemRights.Modify | FileSystemRights.Synchronize));
         Assert.True(inheritedModify.IsInherited); // 文件自目录继承而来(交互用户可追加的前提)
         Assert.Equal(interactive, inheritedModify.IdentityReference.Value);
-        Directory.Delete(dir, recursive: true);
+        Directory.Delete(logsDirectory, recursive: true);
     }
 
     // -------------------------------------------------------------- 断言助手(沿 IdentityTests 形态)
