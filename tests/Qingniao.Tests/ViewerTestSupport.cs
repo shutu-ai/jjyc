@@ -11,6 +11,7 @@ using Qingniao.Core.Crypto;
 using Qingniao.Core.Encode;
 using Qingniao.Core.Identity;
 using Qingniao.Core.Transport;
+using Qingniao.LinkManager;
 using Qingniao.ViewerCore;
 using Qingniao.ViewerCore.Present;
 using Qingniao.ViewerCore.Timing;
@@ -354,4 +355,170 @@ internal static class ViewerTestSupport
             await Task.Delay(PollInterval);
         }
     }
+}
+
+/// <summary>
+/// 重连测试专用的虚拟时钟(T15):在 FakeTimeProvider 形态上加「在途定时器」可见性(<see cref="HasPendingTimers"/>)。
+/// 重拨循环跑在线程池续体上——先等「退避定时器已挂起」再推进时间,消除「宿主续体还没挂表、测试已把时间推过格子」
+/// 的调度竞态(挂表晚于推进时,下一格要到再下一次推进才到期,循环即假死)。
+/// </summary>
+internal sealed class SupervisedClock : TimeProvider
+{
+    private readonly object _gate = new();
+    private readonly List<ParkedTimer> _timers = [];
+    private DateTimeOffset _utcNow = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+    /// <summary>是否存在尚未触发的定时器(循环已停在退避等待里,此刻推进时间必到期)。</summary>
+    public bool HasPendingTimers
+    {
+        get { lock (_gate) { return _timers.Count > 0; } }
+    }
+
+    public override DateTimeOffset GetUtcNow() => _utcNow;
+
+    /// <summary>推进虚拟时间,并按注册顺序同步触发所有到期定时器(一次性:触发即移除)。</summary>
+    public void Advance(TimeSpan delta)
+    {
+        ParkedTimer[] due;
+        lock (_gate)
+        {
+            _utcNow += delta;
+            due = _timers.Where(timer => timer.DueTime <= _utcNow).ToArray();
+        }
+
+        foreach (var timer in due)
+        {
+            timer.Fire(_utcNow);
+        }
+    }
+
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+    {
+        var timer = new ParkedTimer(this, callback, state);
+        timer.Change(dueTime, period);
+        return timer;
+    }
+
+    private void Add(ParkedTimer timer)
+    {
+        lock (_gate)
+        {
+            _timers.Add(timer);
+        }
+    }
+
+    private void Remove(ParkedTimer timer)
+    {
+        lock (_gate)
+        {
+            _timers.Remove(timer);
+        }
+    }
+
+    /// <summary>虚拟定时器:到期的判定由 <see cref="SupervisedClock.Advance"/> 驱动(单发:触发后自动移除)。</summary>
+    private sealed class ParkedTimer(SupervisedClock owner, TimerCallback? callback, object? state) : ITimer
+    {
+        private readonly object _gate = new();
+        private DateTimeOffset _dueTime;
+        private bool _disposed;
+
+        public DateTimeOffset DueTime
+        {
+            get { lock (_gate) { return _dueTime; } }
+        }
+
+        public bool Change(TimeSpan dueTime, TimeSpan period)
+        {
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (dueTime == Timeout.InfiniteTimeSpan)
+                {
+                    owner.Remove(this);
+                    return true;
+                }
+
+                _dueTime = owner.GetUtcNow() + dueTime;
+                owner.Add(this);
+                return true;
+            }
+        }
+
+        internal void Fire(DateTimeOffset now)
+        {
+            bool fire;
+            lock (_gate)
+            {
+                fire = !_disposed && now >= _dueTime;
+                if (fire)
+                {
+                    owner.Remove(this);
+                }
+            }
+
+            if (fire)
+            {
+                callback?.Invoke(state);
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_gate)
+            {
+                _disposed = true;
+            }
+
+            owner.Remove(this);
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            Dispose();
+            return ValueTask.CompletedTask;
+        }
+    }
+}
+
+/// <summary>逐候选拨号假件(T15):按脚本交出 / 抛出,记录每次调用的候选、单候选预算与发起方校验模式供断言;
+/// 脚本耗尽后的多余拨号即测试失败(防叠发 / 防多余重试的显式守卫)。</summary>
+internal sealed class CandidateScriptedDialer
+{
+    private readonly object _gate = new();
+    private readonly Queue<Func<NoiseInitiatorOptions, CancellationToken, Task<ViewClient>>> _script = [];
+
+    public List<(EndpointCandidate Candidate, TimeSpan Budget, NoiseInitiatorOptions Initiator)> Calls { get; } = [];
+
+    public void Enqueue(Func<NoiseInitiatorOptions, CancellationToken, Task<ViewClient>> step)
+    {
+        lock (_gate)
+        {
+            _script.Enqueue(step);
+        }
+    }
+
+    public CandidateDialAsync Dial => (candidate, identity, initiator, budget, cancellationToken) =>
+    {
+        Func<NoiseInitiatorOptions, CancellationToken, Task<ViewClient>> step;
+        lock (_gate)
+        {
+            Calls.Add((candidate, budget, initiator));
+            Assert.True(_script.Count > 0, $"拨号脚本耗尽:候选 {candidate.EndPoint} 不应有第 {Calls.Count} 次拨号。");
+            step = _script.Dequeue();
+        }
+
+        return step(initiator, cancellationToken);
+    };
+}
+
+/// <summary>假发现器(T15):Fire 在调用线程上同步触发 PeerFound,与真库语义一致(与 DeviceDirectoryTests 同法)。</summary>
+internal sealed class FakePeerDiscovery : IMdnsDiscovery
+{
+    public event EventHandler<PeerDiscovered>? PeerFound;
+
+    public void Fire(PeerDiscovered discovered) => PeerFound?.Invoke(this, discovered);
+
+    public Task StartAsync(CancellationToken ct = default) => Task.CompletedTask;
+
+    public Task StopAsync() => Task.CompletedTask;
 }

@@ -43,6 +43,9 @@ public partial class MainWindow : Window
 
     private readonly HostNavigator _navigator = new();
 
+    /// <summary>重连门闸(T15 审查修复):会话视图导航即换代——换代后待决的自动重连启动与重拨交付一律作废。</summary>
+    private readonly ReconnectGate _reconnectGate = new();
+
     private readonly DispatcherTimer _statusTimer;
 
     private ViewerSession? _session;
@@ -203,7 +206,16 @@ public partial class MainWindow : Window
             text => Dispatcher.BeginInvoke(() => SetState(text)),
             _context.Log);
         supervisor.Reconnected += dial => Dispatcher.BeginInvoke(() =>
-            AttachNewSession(_redialEntry ?? entry, dial));
+        {
+            // 交付闸:重拨期间用户已导航离开会话视图(代次已换)→ 不采用、不导航,句柄就地释放(R2① 不留泄漏)
+            if (_closing || _reconnectGate.IsDialStale())
+            {
+                _ = DisposeQuietlyAsync(dial.Client);
+                return;
+            }
+
+            AttachNewSession(_redialEntry ?? entry, dial);
+        });
         supervisor.Stopped += (copy, canRetry) => Dispatcher.BeginInvoke(() =>
         {
             SetState(copy);
@@ -213,14 +225,24 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 一次重拨(生产缝):目录重读(网卡变更后目录可能整体重建,快照即最新事实)→ 指纹精确取同一身份
-    /// (候选重算),不在目录时兜底同名异指纹条目(② 身份变化在拨号前如实阻断)→ 完整连接流程。
-    /// 设备已从目录消失、身份读取失败均按诚实分类收场,不自动重生成身份。
+    /// 一次重拨(生产缝):导航代次捕获(交付闸)→ 目录重读(网卡变更后目录可能整体重建,快照即最新
+    /// 事实;目录停摆如实点名,不冒充「设备不在目录」)→ 指纹精确取同一身份(候选重算),不在目录时兜底
+    /// 同名异指纹条目(② 身份变化在拨号前如实阻断)→ 完整连接流程。设备已从目录消失、身份读取失败均按
+    /// 诚实分类收场,不自动重生成身份。
     /// </summary>
     private async Task<ConnectFlowResult> RedialAsync(string fingerprint, string deviceName, CancellationToken cancellationToken)
     {
-        var entry = ReconnectSupervisor.ResolveEntry(
-            _context.DirectoryProvider()?.Snapshot() ?? [], fingerprint, deviceName);
+        _reconnectGate.CaptureForDial(); // 交付闸的第一半:拨号开始的代次(交付时据此判过期)
+        var directory = _context.DirectoryProvider();
+        if (directory is null)
+        {
+            // 目录停摆(身份读取失败 / 重建失败时宿主置空,重建后恢复):如实点名,不当作「设备不在目录」
+            return new ConnectFlowResult.Failed(
+                ConnectFailureKind.NoCandidates,
+                "未能重连:设备目录尚未就绪(等待目录重建后自动再试;若持续如此请重启应用)。");
+        }
+
+        var entry = ReconnectSupervisor.ResolveEntry(directory.Snapshot(), fingerprint, deviceName);
         if (entry is null)
         {
             return new ConnectFlowResult.Failed(
@@ -270,6 +292,7 @@ public partial class MainWindow : Window
     private void ShowListPage()
     {
         _navigator.ShowListPage();
+        _reconnectGate.LeaveSessionView(); // 换代:待决的自动重连启动与重拨交付自此作废(不得从列表页背后偷起)
         BackButton.IsEnabled = false;
         SetState("未连接");
         _list.NotifySessionEnded();
@@ -336,6 +359,7 @@ public partial class MainWindow : Window
         _session = null;
         RenderArea.Detach();
         _context.SessionActiveChanged?.Invoke(false);
+        var generation = _reconnectGate.CaptureForSessionEnd(); // 让出界面线程之前捕获(旧会话释放在下个 await 让出)
         if (ended is not null)
         {
             await ended.DisposeAsync();
@@ -348,7 +372,9 @@ public partial class MainWindow : Window
             // 其余如实呈现不自动重连(R16:不打扰对方)
             switch (ReconnectSupervisor.ClassifySessionEnd(e))
             {
-                case ReconnectVerdict.Redial when _reconnect is not null && !_closing:
+                case ReconnectVerdict.Redial when _reconnect is not null && !_closing
+                    && _reconnectGate.MayAutoStart(generation):
+                    // 换代闸:让出界面线程期间用户已导航(「断开并返回」落在释放的 await 上)→ 不再发起
                     _reconnect.Start();
                     break;
                 case ReconnectVerdict.Stop stop:

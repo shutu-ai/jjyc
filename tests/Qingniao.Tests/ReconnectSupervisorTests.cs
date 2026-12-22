@@ -1,11 +1,12 @@
 // 断线自动重连监理(M3A-T15)的单元测试:传输类掉线 → 退避 2s/5s/10s 恰三次重拨(退避在每次尝试之前,假时钟驱动)、
 // 三败即诚实失败态(点名最后一次失败,亮「重连」)、Busy / 身份拒 / 指纹校验失败等安全类立即停(不打扰对方 / 绝不重试)、
 // 用户断开与对端正常关停零重拨(分类表)、重连成功交付新 DialResult(新 ViewerSession 采用,输入桥重挂)、
-// 取消不留孤儿拨号(已确立的客户端被释放)。指纹中途变化经真实 ConnectFlow 全流程断言:同名异指纹交钉扎规则表
-// ② 如实阻断,重信放行。全部无窗、不碰网络;时间断言只数「恰好几次拨号」,不卡真实毫秒。
+// 取消不留孤儿拨号(已确立的客户端被释放)、导航换代门闸(换代后待决的启动与交付一律作废,审查修复轮1)。
+// 指纹中途变化经真实 ConnectFlow 全流程断言:同名异指纹交钉扎规则表②如实阻断,重信放行。
+// 全部无窗、不碰网络;时间断言只数「恰好几次拨号」,不卡真实毫秒。共用假件在 ViewerTestSupport(SupervisedClock /
+// CandidateScriptedDialer / FakePeerDiscovery)。
 using System.Net;
 using System.Runtime.Versioning;
-using Qingniao.Core.Crypto;
 using Qingniao.Core.Identity;
 using Qingniao.Core.Input;
 using Qingniao.Core.Logging;
@@ -423,6 +424,35 @@ public sealed class ReconnectSupervisorTests : IAsyncDisposable
         Assert.False(harness.Supervisor.IsActive);
     }
 
+    // ---------------------------------------------------------------- 门闸:导航换代作废启动与交付(审查修复轮1)
+
+    [Fact]
+    public void ReconnectGate_NavigationBetweenCaptureAndCheck_VoidsStartAndDelivery()
+    {
+        var gate = new ReconnectGate();
+
+        // 启动闸:会话收场处理让出界面线程前捕获代次;让出期间用户「断开并返回」导航换代
+        // → 恢复后不得发起自动重连(否则在列表页背后偷起重连,成功还会把用户拽回会话视图)
+        var captured = gate.CaptureForSessionEnd();
+        gate.LeaveSessionView();
+        Assert.False(gate.MayAutoStart(captured));
+        gate.LeaveSessionView(); // 再次换代:更早的捕获依旧作废
+        Assert.False(gate.MayAutoStart(captured));
+
+        // 交付闸:重拨缝在拨号开始捕获代次;重拨期间用户导航离开 → 交付过期
+        // (接线据此就地释放拨号交付的句柄,R2① 不留泄漏,不采用不导航)
+        gate.CaptureForDial();
+        gate.LeaveSessionView();
+        Assert.True(gate.IsDialStale());
+
+        // 未换代:两个闸都放行
+        var fresh = new ReconnectGate();
+        var startGeneration = fresh.CaptureForSessionEnd();
+        fresh.CaptureForDial();
+        Assert.True(fresh.MayAutoStart(startGeneration));
+        Assert.False(fresh.IsDialStale());
+    }
+
     // ---------------------------------------------------------------- 假件与装配
 
     private static Harness NewHarness() => new();
@@ -482,129 +512,6 @@ public sealed class ReconnectSupervisorTests : IAsyncDisposable
         }
         catch (IOException)
         {
-        }
-    }
-
-    /// <summary>
-    /// 监理测试专用虚拟时钟:在既有 FakeTimeProvider 形态上加「在途定时器」可见性(<see cref="HasPendingTimers"/>)。
-    /// 重拨循环跑在线程池续体上——先等「退避定时器已挂起」再推进时间,消除「宿主续体还没挂表、测试已把时间推过格子」
-    /// 的调度竞态(挂表晚于推进时,下一格要到再下一次推进才到期,循环即假死)。
-    /// </summary>
-    internal sealed class SupervisedClock : TimeProvider
-    {
-        private readonly object _gate = new();
-        private readonly List<ParkedTimer> _timers = [];
-        private DateTimeOffset _utcNow = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
-
-        /// <summary>是否存在尚未触发的定时器(循环已停在退避等待里,此刻推进时间必到期)。</summary>
-        public bool HasPendingTimers
-        {
-            get { lock (_gate) { return _timers.Count > 0; } }
-        }
-
-        public override DateTimeOffset GetUtcNow() => _utcNow;
-
-        /// <summary>推进虚拟时间,并按注册顺序同步触发所有到期定时器(一次性:触发即移除)。</summary>
-        public void Advance(TimeSpan delta)
-        {
-            ParkedTimer[] due;
-            lock (_gate)
-            {
-                _utcNow += delta;
-                due = _timers.Where(timer => timer.DueTime <= _utcNow).ToArray();
-            }
-
-            foreach (var timer in due)
-            {
-                timer.Fire(_utcNow);
-            }
-        }
-
-        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
-        {
-            var timer = new ParkedTimer(this, callback, state);
-            timer.Change(dueTime, period);
-            return timer;
-        }
-
-        private void Add(ParkedTimer timer)
-        {
-            lock (_gate)
-            {
-                _timers.Add(timer);
-            }
-        }
-
-        private void Remove(ParkedTimer timer)
-        {
-            lock (_gate)
-            {
-                _timers.Remove(timer);
-            }
-        }
-
-        /// <summary>虚拟定时器:到期的判定由 <see cref="SupervisedClock.Advance"/> 驱动(单发:触发后自动移除)。</summary>
-        private sealed class ParkedTimer(SupervisedClock owner, TimerCallback? callback, object? state) : ITimer
-        {
-            private readonly object _gate = new();
-            private DateTimeOffset _dueTime;
-            private bool _disposed;
-
-            public DateTimeOffset DueTime
-            {
-                get { lock (_gate) { return _dueTime; } }
-            }
-
-            public bool Change(TimeSpan dueTime, TimeSpan period)
-            {
-                lock (_gate)
-                {
-                    ObjectDisposedException.ThrowIf(_disposed, this);
-                    if (dueTime == Timeout.InfiniteTimeSpan)
-                    {
-                        owner.Remove(this);
-                        return true;
-                    }
-
-                    _dueTime = owner.GetUtcNow() + dueTime;
-                    owner.Add(this);
-                    return true;
-                }
-            }
-
-            internal void Fire(DateTimeOffset now)
-            {
-                bool fire;
-                lock (_gate)
-                {
-                    fire = !_disposed && now >= _dueTime;
-                    if (fire)
-                    {
-                        owner.Remove(this);
-                    }
-                }
-
-                if (fire)
-                {
-                    callback?.Invoke(state);
-                }
-            }
-
-            public void Dispose()
-            {
-                lock (_gate)
-                {
-                    _disposed = true;
-                }
-
-                owner.Remove(this);
-            }
-
-            public ValueTask DisposeAsync()
-            {
-                Dispose();
-                return ValueTask.CompletedTask;
-            }
         }
     }
 
@@ -718,7 +625,7 @@ public sealed class ReconnectSupervisorTests : IAsyncDisposable
 
         public SupervisedClock Clock { get; } = new();
 
-        public FakeDiscovery Discovery { get; } = new();
+        public FakePeerDiscovery Discovery { get; } = new();
 
         public KnownHostsStore Store { get; }
 
@@ -798,36 +705,6 @@ public sealed class ReconnectSupervisorTests : IAsyncDisposable
         }
     }
 
-    /// <summary>逐候选拨号假件:按脚本交出 / 抛出,记录每次调用的候选与发起方校验模式(与 DeviceListViewModelTests 同法)。</summary>
-    private sealed class CandidateScriptedDialer
-    {
-        private readonly object _gate = new();
-        private readonly Queue<Func<NoiseInitiatorOptions, CancellationToken, Task<ViewClient>>> _script = [];
-
-        public List<(EndpointCandidate Candidate, TimeSpan Budget, NoiseInitiatorOptions Initiator)> Calls { get; } = [];
-
-        public void Enqueue(Func<NoiseInitiatorOptions, CancellationToken, Task<ViewClient>> step)
-        {
-            lock (_gate)
-            {
-                _script.Enqueue(step);
-            }
-        }
-
-        public CandidateDialAsync Dial => (candidate, identity, initiator, budget, cancellationToken) =>
-        {
-            Func<NoiseInitiatorOptions, CancellationToken, Task<ViewClient>> step;
-            lock (_gate)
-            {
-                Calls.Add((candidate, budget, initiator));
-                Assert.True(_script.Count > 0, $"拨号脚本耗尽:候选 {candidate.EndPoint} 不应有第 {Calls.Count} 次拨号。");
-                step = _script.Dequeue();
-            }
-
-            return step(initiator, cancellationToken);
-        };
-    }
-
     /// <summary>确认对话框的记录假件:重信询问记下入参并按预设布尔应答。</summary>
     private sealed class RecordingDialogs
     {
@@ -845,17 +722,5 @@ public sealed class ReconnectSupervisorTests : IAsyncDisposable
                 return Task.FromResult(IdentityChangedAnswer);
             },
         };
-    }
-
-    /// <summary>假发现器:Fire 在调用线程上同步触发 PeerFound,与真库语义一致(与 DeviceDirectoryTests 同法)。</summary>
-    private sealed class FakeDiscovery : IMdnsDiscovery
-    {
-        public event EventHandler<PeerDiscovered>? PeerFound;
-
-        public void Fire(PeerDiscovered discovered) => PeerFound?.Invoke(this, discovered);
-
-        public Task StartAsync(CancellationToken ct = default) => Task.CompletedTask;
-
-        public Task StopAsync() => Task.CompletedTask;
     }
 }
