@@ -1,5 +1,6 @@
 using System.Net;
 using System.Runtime.Versioning;
+using Qingniao.Core.Crypto;
 using Qingniao.Core.Identity;
 using Qingniao.Core.Transport;
 
@@ -26,14 +27,21 @@ internal interface IViewSession : IAsyncDisposable
     Task<ControlMessage> ReceiveControlAsync(CancellationToken cancellationToken);
 }
 
-/// <summary>会话连接缝:把端点 + 身份 + 期望指纹变成一条 <see cref="IViewSession"/>。</summary>
+/// <summary>会话连接缝:把端点 + 身份 + 对端校验模式变成一条 <see cref="IViewSession"/>。</summary>
 internal interface IViewSessionConnector
 {
-    /// <summary>连接被控端并完成握手与协商。</summary>
+    /// <summary>连接被控端并完成握手与协商(精确钉扎形:期望指纹逐字比对)。</summary>
     Task<IViewSession> ConnectAsync(
         EndPoint remote,
         NodeIdentity identity,
         string expectedRemoteFingerprint,
+        CancellationToken cancellationToken);
+
+    /// <summary>连接被控端并完成握手与协商(M3A-T9 校验模式形:精确钉扎 / 免预置回调恰给其一,T8)。</summary>
+    Task<IViewSession> ConnectAsync(
+        EndPoint remote,
+        NodeIdentity identity,
+        NoiseInitiatorOptions initiator,
         CancellationToken cancellationToken);
 }
 
@@ -47,6 +55,13 @@ internal sealed class QuicViewSessionConnector : IViewSessionConnector
         string expectedRemoteFingerprint,
         CancellationToken cancellationToken) =>
         new QuicViewSession(await QuicSessionClient.ConnectAsync(remote, identity, expectedRemoteFingerprint, cancellationToken));
+
+    public async Task<IViewSession> ConnectAsync(
+        EndPoint remote,
+        NodeIdentity identity,
+        NoiseInitiatorOptions initiator,
+        CancellationToken cancellationToken) =>
+        new QuicViewSession(await QuicSessionClient.ConnectAsync(remote, identity, initiator, cancellationToken));
 }
 
 /// <summary><see cref="AuthenticatedSession"/> 到 <see cref="IViewSession"/> 的直通适配,不改变载体的任何失败语义;释放即释放底层会话。</summary>

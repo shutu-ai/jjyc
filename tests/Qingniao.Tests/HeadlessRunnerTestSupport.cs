@@ -6,6 +6,7 @@ using System.Net;
 using System.Runtime.Versioning;
 using System.Text.Json;
 using System.Threading.Channels;
+using Qingniao.Core.Crypto;
 using Qingniao.Core.Identity;
 using Qingniao.Core.Input;
 using Qingniao.Core.Transport;
@@ -174,6 +175,14 @@ internal sealed class FlakyConnector(IViewSession session) : IViewSessionConnect
 
         return session;
     }
+
+    /// <summary>校验模式形(M3A-T9):精确钉扎按期望指纹走既有脚本,免预置回调以 null 记录(本假件不做钉扎裁决)。</summary>
+    public Task<IViewSession> ConnectAsync(
+        EndPoint remote,
+        NodeIdentity identity,
+        NoiseInitiatorOptions initiator,
+        CancellationToken cancellationToken) =>
+        ConnectAsync(remote, identity, initiator.ExpectedFingerprint!, cancellationToken);
 }
 
 /// <summary>HeadlessViewRunner 测试的装配。</summary>

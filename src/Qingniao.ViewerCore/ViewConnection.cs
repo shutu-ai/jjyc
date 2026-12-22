@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Quic;
 using System.Net.Sockets;
 using System.Runtime.Versioning;
+using Qingniao.Core.Crypto;
 using Qingniao.Core.Identity;
 using Qingniao.Core.Logging;
 
@@ -48,11 +49,26 @@ public static class ViewConnection
     /// <summary>其后的重试每几次记一条。</summary>
     private const int RetryLogInterval = 4;
 
-    internal static async Task ConnectAsync(
+    internal static Task ConnectAsync(
         ViewClient client,
         EndPoint remote,
         NodeIdentity identity,
         string expectedRemoteFingerprint,
+        TimeSpan connectTimeout,
+        TimeSpan retryDelay,
+        ILog log,
+        CancellationToken cancellationToken) =>
+        ConnectAsync(client, remote, identity, new NoiseInitiatorOptions(expectedRemoteFingerprint, null), connectTimeout, retryDelay, log, cancellationToken);
+
+    /// <summary>
+    /// 发起方校验模式形(M3A-T8/T9):<paramref name="initiator"/> 恰给其一(精确钉扎的期望指纹 / 免预置的校验回调),
+    /// 交给 <see cref="ViewClient.ConnectAsync"/> 的选项重载。其余语义与指纹字符串形完全一致。
+    /// </summary>
+    internal static async Task ConnectAsync(
+        ViewClient client,
+        EndPoint remote,
+        NodeIdentity identity,
+        NoiseInitiatorOptions initiator,
         TimeSpan connectTimeout,
         TimeSpan retryDelay,
         ILog log,
@@ -75,7 +91,7 @@ public static class ViewConnection
             attempt.CancelAfter(ViewerOptions.ConnectAttemptTimeout);
             try
             {
-                await client.ConnectAsync(remote, identity, expectedRemoteFingerprint, attempt.Token).ConfigureAwait(false);
+                await client.ConnectAsync(remote, identity, initiator, attempt.Token).ConfigureAwait(false);
                 return;
             }
             catch (Exception exception) when (IsRetryable(exception, attempt.IsCancellationRequested, cancellationToken.IsCancellationRequested))
@@ -97,6 +113,68 @@ public static class ViewConnection
 
                 await Task.Delay(retryDelay, cancellationToken).ConfigureAwait(false);
             }
+        }
+    }
+
+    /// <summary>
+    /// 候选拨号(M3A-T9,连接策略引擎的每候选拨号缝,见 <see cref="ConnectPlanner"/>):新建查看客户端,
+    /// 以 <paramref name="attemptBudget"/> 为时限沿既有有界重试语义连接单一候选端点;成功交出<b>已确立会话</b>的
+    /// 客户端(R2①:调用方直接复用,不重拨——重拨会对端重复审批);失败不留半成品(已建的客户端一并释放),
+    /// 失败按既有语义原样上抛(超时 <see cref="TimeoutException"/> / 身份被拒 / 校验失败 / 协议错误 / 调用方取消)。
+    /// </summary>
+    /// <param name="createClient">查看客户端工厂(每候选新建:一个客户端只承载一次会话;GUI/T11 在此挂上呈现器窗口句柄)。</param>
+    /// <param name="candidate">本候选(端点 + 路径种类)。</param>
+    /// <param name="identity">本机节点身份。</param>
+    /// <param name="initiator">发起方校验模式(精确钉扎 / 免预置回调,恰给其一;T8)。</param>
+    /// <param name="attemptBudget">本候选的时限(规划器按候选均分总预算、下限 3s)。</param>
+    /// <param name="log">日志;null 时用查看端组件日志。</param>
+    /// <param name="cancellationToken">取消令牌(调用方取消与规划器总预算共用)。</param>
+    public static Task<ViewClient> DialAsync(
+        Func<ViewClient> createClient,
+        EndpointCandidate candidate,
+        NodeIdentity identity,
+        NoiseInitiatorOptions initiator,
+        TimeSpan attemptBudget,
+        ILog? log = null,
+        CancellationToken cancellationToken = default) =>
+        DialAsync(createClient, candidate, identity, initiator, attemptBudget, ViewerOptions.DefaultConnectRetryDelay, log, cancellationToken);
+
+    /// <summary><see cref="DialAsync(Func{ViewClient}, EndpointCandidate, NodeIdentity, NoiseInitiatorOptions, TimeSpan, ILog?, CancellationToken)"/> 的内部形:重试间隔可替(测试取零,不靠睡眠)。</summary>
+    internal static async Task<ViewClient> DialAsync(
+        Func<ViewClient> createClient,
+        EndpointCandidate candidate,
+        NodeIdentity identity,
+        NoiseInitiatorOptions initiator,
+        TimeSpan attemptBudget,
+        TimeSpan retryDelay,
+        ILog? log,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(createClient);
+        ArgumentNullException.ThrowIfNull(candidate);
+        ArgumentNullException.ThrowIfNull(identity);
+        ArgumentNullException.ThrowIfNull(initiator);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(attemptBudget.Ticks);
+        ArgumentOutOfRangeException.ThrowIfLessThan(retryDelay, TimeSpan.Zero);
+
+        var client = createClient();
+        try
+        {
+            await ConnectAsync(
+                client,
+                candidate.EndPoint,
+                identity,
+                initiator,
+                attemptBudget,
+                retryDelay,
+                log ?? Log.ForComponent(ViewClient.ComponentName),
+                cancellationToken).ConfigureAwait(false);
+            return client;
+        }
+        catch
+        {
+            await client.DisposeAsync().ConfigureAwait(false); // 失败不留半成品(与 ViewerSession 同纪律)
+            throw;
         }
     }
 

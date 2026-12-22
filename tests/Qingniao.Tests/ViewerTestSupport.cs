@@ -7,6 +7,7 @@ using System.Net;
 using System.Runtime.Versioning;
 using System.Text.Json;
 using System.Threading.Channels;
+using Qingniao.Core.Crypto;
 using Qingniao.Core.Encode;
 using Qingniao.Core.Identity;
 using Qingniao.Core.Transport;
@@ -152,6 +153,14 @@ internal sealed class FakeSessionConnector(FakeViewSession session) : IViewSessi
         Interlocked.Increment(ref _connectCount);
         return Task.FromResult<IViewSession>(session);
     }
+
+    /// <summary>校验模式形(M3A-T9):精确钉扎记下期望指纹,免预置回调记为 null(本假件不做钉扎裁决)。</summary>
+    public Task<IViewSession> ConnectAsync(
+        EndPoint remote,
+        NodeIdentity identity,
+        NoiseInitiatorOptions initiator,
+        CancellationToken cancellationToken) =>
+        ConnectAsync(remote, identity, initiator.ExpectedFingerprint!, cancellationToken);
 }
 
 /// <summary>

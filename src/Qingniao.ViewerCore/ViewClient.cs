@@ -1,5 +1,6 @@
 using System.Net;
 using System.Runtime.Versioning;
+using Qingniao.Core.Crypto;
 using Qingniao.Core.Encode;
 using Qingniao.Core.Identity;
 using Qingniao.Core.Input;
@@ -235,22 +236,36 @@ public sealed class ViewClient : IAsyncDisposable
 
     /// <summary>
     /// 连接被控端(QUIC + Noise_XX 握手 + 协议协商,由 T4 载体完成)。一个 ViewClient 只能连接一次。
+    /// 精确钉扎形:期望的被控端指纹逐字比对,不符即握手失败。
     /// </summary>
     /// <param name="remote">被控端会话端点。</param>
     /// <param name="identity">本机节点身份。</param>
     /// <param name="expectedRemoteFingerprint">期望的被控端指纹(16 位十六进制)。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    public async Task ConnectAsync(EndPoint remote, NodeIdentity identity, string expectedRemoteFingerprint, CancellationToken cancellationToken)
+    public Task ConnectAsync(EndPoint remote, NodeIdentity identity, string expectedRemoteFingerprint, CancellationToken cancellationToken) =>
+        ConnectAsync(remote, identity, new NoiseInitiatorOptions(expectedRemoteFingerprint, null), cancellationToken);
+
+    /// <summary>
+    /// 连接被控端(M3A-T9 发起方校验模式形):<paramref name="initiator"/> 恰给其一——精确钉扎的期望指纹
+    /// (经上形)或免预置的实测指纹校验回调(T8;被拒即 <see cref="NoiseFingerprintMismatchException"/>,握手失败、
+    /// 会话不确立)。其余语义(单会话纪律、失败不留半成品)与上形一致。一个 ViewClient 只能连接一次。
+    /// </summary>
+    /// <param name="remote">被控端会话端点。</param>
+    /// <param name="identity">本机节点身份。</param>
+    /// <param name="initiator">发起方校验模式(恰给其一)。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    public async Task ConnectAsync(EndPoint remote, NodeIdentity identity, NoiseInitiatorOptions initiator, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         ArgumentNullException.ThrowIfNull(remote);
         ArgumentNullException.ThrowIfNull(identity);
+        ArgumentNullException.ThrowIfNull(initiator);
         if (Volatile.Read(ref _session) is not null)
         {
             throw new InvalidOperationException("已连接:一个 ViewClient 只承载一次会话,重连须新建。");
         }
 
-        var session = await _connector.ConnectAsync(remote, identity, expectedRemoteFingerprint, cancellationToken).ConfigureAwait(false);
+        var session = await _connector.ConnectAsync(remote, identity, initiator, cancellationToken).ConfigureAwait(false);
         _session = session;
         _log.Info($"查看端已连接被控端,对端指纹 {session.RemoteFingerprint}");
     }
