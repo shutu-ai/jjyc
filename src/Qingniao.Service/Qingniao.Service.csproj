@@ -1,6 +1,15 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
+    <!-- M3-T13:Windows 服务形态(SCM 宿主)。.NET 无 in-box SCM 宿主 API(实测 net10.0-windows 编译 ServiceBase
+         子类报 CS1069 类型转发)。nuget.org 无 "System.ServiceProcess.ServiceBase" 包 ID(实测 NU1101)——
+         ServiceBase 的官方承载包即 System.ServiceProcess.ServiceController(裁定 ③ 的同实质修正,net10.0 lib
+         实证含 ServiceBase 全套 SCM API;唯一依赖 System.Diagnostics.EventLog 10.0.0)。API 全部
+         [SupportedOSPlatform("windows")],宿主类以类级 SupportedOSPlatform 标注收紧。 -->
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Qingniao.Core\Qingniao.Core.csproj" />
     <ProjectReference Include="..\Qingniao.Mesh\Qingniao.Mesh.csproj" />
     <ProjectReference Include="..\Qingniao.LinkManager\Qingniao.LinkManager.csproj" />
