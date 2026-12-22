@@ -71,8 +71,12 @@ public class DeviceStore
     }
 
     /// <summary>
-    /// 全量落盘当前条目(受限 ACL 目录就绪 + AclFile 原子写)。失败原样抛出 IO 异常,由调用方
-    /// 决定重试时机(目录按节流批次重试,失败批次丢失但下一次变更即整快照重写)。
+    /// 全量落盘当前条目(受限 ACL 目录就绪 + 原子替换)。devices.json 是<b>高频覆写</b>的缓存文件,
+    /// <c>AclFile.WriteWithAcl</c> 的「create-once、目标已存在静默返回」契约不适用——沿 KnownHostsStore
+    /// 同款构件:<see cref="AclFile.WriteTempWithAcl"/>(临时文件建文件即挂受限 ACL、WriteThrough 落盘)
+    /// + <c>File.Move(overwrite: true)</c> 原子替换(与 TrustList 落盘同纪律);落位文件的受限 ACL
+    /// 来自临时文件本身。失败清临时文件后原样抛出 IO 异常,由调用方决定重试时机(目录按节流批次
+    /// 重试,失败批次丢失但下一次变更即整快照重写)。
     /// </summary>
     public virtual void Save(IReadOnlyList<DeviceEntry> entries)
     {
@@ -88,7 +92,30 @@ public class DeviceStore
             Version = FormatVersion,
             Devices = [.. entries.Select(ToDto)],
         };
-        AclFile.WriteWithAcl(FilePath, JsonSerializer.SerializeToUtf8Bytes(file, FileOptions));
+
+        var tempPath = $"{FilePath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            AclFile.WriteTempWithAcl(tempPath, JsonSerializer.SerializeToUtf8Bytes(file, FileOptions));
+            IoFile.Move(tempPath, FilePath, overwrite: true);
+        }
+        catch
+        {
+            TryDeleteQuietly(tempPath);
+            throw;
+        }
+    }
+
+    /// <summary>尽力删除残留临时文件;失败不掩盖「写盘失败」的原始异常。</summary>
+    private static void TryDeleteQuietly(string path)
+    {
+        try
+        {
+            IoFile.Delete(path);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+        }
     }
 
     // ---------------------------------------------------------------- 解析

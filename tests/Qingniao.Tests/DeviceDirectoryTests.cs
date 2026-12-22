@@ -296,6 +296,46 @@ public class DeviceDirectoryTests : IDisposable
     }
 
     [Fact]
+    [SupportedOSPlatform("windows")] // ACL 状态断言为 Windows 专属 API(项目硬约束:Windows-only)
+    public void DeviceStore_SaveTwice_SecondSaveOverwritesFirst()
+    {
+        // R15 回归钉:AclFile.WriteWithAcl 是 create-once 契约(目标已存在即静默让位),
+        // 高频覆写的 devices.json 须走 WriteTempWithAcl + Move(overwrite:true) 原子替换——
+        // 第二次保存必须真实覆盖首存内容,而非静默 no-op。
+        var filePath = Path.Combine(_tempDir, "overwrite.json");
+        var store = new DeviceStore(filePath);
+        store.Save(
+        [
+            new DeviceEntry(
+                FingerprintA, "PC-A", 13381,
+                new IPEndPoint[] { new(IPAddress.Parse("192.168.1.10"), 13381) },
+                null, new DateTimeOffset(2026, 1, 1, 8, 0, 0, TimeSpan.Zero), DevicePresence.Online),
+        ]);
+
+        store.Save(
+        [
+            new DeviceEntry(
+                FingerprintA, "PC-A-改名", 13390,
+                new IPEndPoint[] { new(IPAddress.Parse("192.168.1.99"), 13390) },
+                "200:abcd::1", new DateTimeOffset(2026, 1, 1, 9, 30, 0, TimeSpan.Zero), DevicePresence.Offline),
+        ]);
+
+        var entry = Assert.Single(store.Load()); // 重新从磁盘载入:得到的是 v2 而非 v1
+        Assert.Equal(FingerprintA, entry.Fingerprint);
+        Assert.Equal("PC-A-改名", entry.Name);
+        Assert.Equal(13390, entry.SessionPort);
+        var endpoint = Assert.Single(entry.LanEndpoints);
+        Assert.Equal(IPAddress.Parse("192.168.1.99"), endpoint.Address);
+        Assert.Equal(13390, endpoint.Port);
+        Assert.Equal("200:abcd::1", entry.OverlayAddress);
+        Assert.Equal(new DateTimeOffset(2026, 1, 1, 9, 30, 0, TimeSpan.Zero), entry.LastSeen);
+        Assert.Equal(DevicePresence.Offline, entry.State);
+
+        Assert.True(AclFile.HasFullControlAcl(filePath), "覆写落位后的 devices.json 须仍为受限 ACL");
+        Assert.Empty(Directory.GetFiles(_tempDir, "*.tmp")); // 临时文件不残留
+    }
+
+    [Fact]
     public async Task Directory_Persist_ThrottledToOneWritePerSecond_Batched()
     {
         await using var directory = NewDirectory();
