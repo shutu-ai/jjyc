@@ -22,7 +22,7 @@
 ;                         子进程(YggdrasilConfigWriter 写 Listen: tcp://0.0.0.0:13371),非服务 exe;
 ;                         规则按实际监听者定向,否则放行永不命中、而真正需要的入站被默认拒
 ;   ④ 自启:HKCU Run 值名 jjyc = "…\viewer\Qingniao.Viewer.exe" --tray(与 T10 StartupLauncher.BuildCommand
-;      同形;每用户首次运行 GUI 时应用侧 StartupLauncher 兜底重写——本值写在提权用户 hive,见 runbook 注)
+;      同形;跨账户提权的 hive 边界与 GUI 侧兜底接线现状见 runbook「自启键」节)
 ;   ⑤ 卸载:防火墙三条按名删 → 杀查看端 GUI → sc stop/delete(等待落账)→ 残留 ygg/助手兜底杀 →
 ;      Run 值删除([Registry] uninsdeletevalue)→ {app} 目录清空([UninstallDelete]);
 ;      身份/信任不删:%ProgramData%\Qingniao、%LocalAppData%\Qingniao 原样保留,卸载结束独立提示
@@ -65,8 +65,8 @@ ArchitecturesAllowed=x64compatible
 ; 正规提升(审批修订:UAC;管理员语境下 [Code] 的 sc/netsh/taskkill 才有权限)
 PrivilegesRequired=admin
 ; 知情选择(非疏漏):④ 的 HKCU Run 写在「提权所用的那个账户」hive——同一用户提权(常见形态)即本意;
-; 跨账户提权时该值落他人 hive,真正的每用户自启由应用侧 StartupLauncher 首次运行 GUI 时兜底重写
-; (T10,brief ④ 同款措辞)。hive 边界与卸载残留注记见 runbook「自启键」节
+; 跨账户提权时该值落他人 hive(T10 的 StartupLauncher API 已备,GUI 侧自动兜底接线未落地,T17 验收项)。
+; hive 边界与卸载残留注记见 runbook「自启键」节
 UsedUserAreasWarning=no
 OutputDir={#OutputDir}
 OutputBaseFilename=jjyc-setup-{#AppVersion}

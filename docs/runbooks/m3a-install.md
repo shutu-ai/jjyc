@@ -109,8 +109,9 @@ dir "%ProgramData%\Qingniao"   :: 首次启动后出现(身份/日志;全新机�
 - 值:`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`,值名 `jjyc`,
   数据 = `"C:\Program Files\jjyc\viewer\Qingniao.Viewer.exe" --tray`(与 T10 `StartupLauncher.BuildCommand` 同形)。
 - **提权 hive 注记**:安装器以管理员运行;该值写在「UAC 提权所用的那个账户」的 hive。同一账户提权(最常见)
-  即本意;若用**另一个管理员账户**提权安装,登录目标用户后**首次运行查看端**时,应用侧 `StartupLauncher`
-  会兜底重写本用户 hive 的自启键(T10 语义),无需手工处理。
+  即本意;若用**另一个管理员账户**提权安装,该值落在他账户 hive,目标用户暂无自启键——T10 的
+  `StartupLauncher` API 已备,但查看端 GUI 的自动兜底接线截至本 runbook 对应代码尚未落地
+  (T17 验收项);接线落地前,跨账户提权安装后目标用户需手动处理自启。
 - **卸载残留边界**:卸载器同样只删「运行卸载所提权账户」hive 的该值。多用户机器上如怀疑其他用户 hive
   有残留,该用户登录后查 §1.4 的 `reg query`(应用行为不受影响,仅启动项多余)。
 
