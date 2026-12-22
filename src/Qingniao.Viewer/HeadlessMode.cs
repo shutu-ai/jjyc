@@ -1,3 +1,6 @@
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
 using Qingniao.ViewerCore;
 using Qingniao.ViewerCore.Timing;
 
@@ -8,9 +11,34 @@ namespace Qingniao.Viewer;
 /// 把 M2-L 的各列测得值打到标准输出。不建任何窗口、不呈现,解出的帧计数后即释放——所以「呈现 fps」这一列在无窗模式里是
 /// <b>解码帧率</b>;真正的呈现帧率以 WPF 窗口状态条为准。
 /// <para>Ctrl+C 提前结束:运行以 <see cref="OperationCanceledException"/> 收场、不出测量结果(半截会话不是一次测量),退出码 1。</para>
+/// <para>M3A-T10 起 exe 为 WinExe(控制台子系统 → GUI 子系统):进程不再自带控制台,控制台模式(--headless / 帮助)
+/// 先经 <see cref="AttachParentConsole"/> 挂回父控制台恢复输出;<c>dotnet run</c> / 资源管理器双击启动时控制台窗口
+/// 消失属预期(runbook 已注明)。</para>
 /// </summary>
 internal static class HeadlessMode
 {
+    /// <summary>AttachConsole 的特殊进程 id:挂到启动本进程的父进程控制台。</summary>
+    private const uint AttachParentProcess = unchecked(0xFFFFFFFF);
+
+    /// <summary>
+    /// 把输出挂回父控制台并恢复 UTF-8(WinExe 切换后控制台模式的恢复步;M3A-T10):
+    /// 无父控制台(资源管理器 / 双击)或已重定向时静默放行——重定向场景标准流照常可用。
+    /// </summary>
+    public static void AttachParentConsole()
+    {
+        if (!AttachConsole(AttachParentProcess))
+            return; // 无父控制台可挂:输出落重定向流或无处可落,均不阻断
+
+        try
+        {
+            Console.OutputEncoding = Encoding.UTF8;
+        }
+        catch (Exception exception) when (exception is IOException)
+        {
+            // 控制台编码设置失败(如重定向环境不支持)时忽略,继续运行
+        }
+    }
+
     public static async Task<int> RunAsync(string[] args)
     {
         HeadlessCommandLine command;
@@ -73,4 +101,8 @@ internal static class HeadlessMode
 
     private static void WriteColumn(string name, LatencyStats stats, string unit) =>
         Console.WriteLine($"{name}:P50 {stats.P50Ms:F2} / P95 {stats.P95Ms:F2} / P99 {stats.P99Ms:F2} {unit}(样本 {stats.Count})");
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AttachConsole(uint processId);
 }

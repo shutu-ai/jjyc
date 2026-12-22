@@ -1,22 +1,36 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <!-- M2-T10:主控端 WPF 壳(目标输入 / 连接断开 / 状态条 / HwndHost 渲染区 / 键鼠捕获)。查看端的全部核心(连接、解码、呈现、
-       延迟计量、无窗运行)在 Qingniao.ViewerCore,这里只有窗口与输入桥。
-       目标框架 net10.0-windows:UseWPF 要求 Windows TFM,是本仓库里对 AGENTS.md 硬约束 5 的唯一合规工程;本工程不被任何
-       net10.0 工程引用(测试经 ViewerCore 走),不产生 NU1201。 -->
+  <!-- M2-T10:主控端 WPF 壳;M3A-T10:统一 GUI 宿主(托盘 / 信任询问弹窗 / HKCU 自启 / 单实例)。
+       查看端的全部核心(连接、解码、呈现、延迟计量、无窗运行)在 Qingniao.ViewerCore,这里只有窗口、托盘与宿主装配。
+       目标框架 net10.0-windows:UseWPF 要求 Windows TFM,是本仓库里对 AGENTS.md 硬约束 5 的唯一合规工程。
+       M3A-T10 起测试工程(Qingniao.Tests,已随本任务切到 net10.0-windows)直接引用本工程:TrustPromptClient /
+       StartupLauncher / SingleInstanceGuard 等逻辑件落在本工程 Tray/ 下,单测直达;窗口与托盘仍为手工冒烟。 -->
   <PropertyGroup>
-    <OutputType>Exe</OutputType>
+    <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <RootNamespace>Qingniao.Viewer</RootNamespace>
     <AssemblyName>Qingniao.Viewer</AssemblyName>
-    <!-- OutputType=Exe(控制台子系统,而非 WinExe):无窗复测(带 headless 开关)的结果要经标准输出给操作者;
-         代价是从资源管理器双击启动窗口时会伴随一个控制台窗口(M2 的 MVP 壳,不做双模进程)。 -->
+    <!-- OutputType=WinExe(M3A-T10,裁定①单进程统一 GUI):双击启动不再伴随控制台窗口;无窗复测(headless 开关)与
+         help 开关经 HeadlessMode.AttachParentConsole(ATTACH_PARENT_PROCESS)重新挂回父控制台输出;
+         dotnet run / 资源管理器启动时控制台窗口消失属预期(runbook 已注明)。 -->
   </PropertyGroup>
+
+  <!-- 依赖裁定②(APPROVED,计划 §六/§A7):Hardcodet.NotifyIcon.Wpf 2.0.1——WPF 无 in-box 托盘支持,
+       手写 Shell_NotifyIcon 互操作约 300 行且消息循环 / 菜单边界多;实测 2.0.1 支持 net10.0-windows(restore+build 过)。
+       仅运行时托盘渲染,无遥测。 -->
+  <ItemGroup>
+    <PackageReference Include="Hardcodet.NotifyIcon.Wpf" Version="2.0.1" />
+  </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Qingniao.ViewerCore\Qingniao.ViewerCore.csproj" />
+  </ItemGroup>
+
+  <!-- M3A-T10:Tray/ 逻辑件(管道客户端 / 注册表自启 / 单实例互斥)的单元测试缝对测试工程可见 -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="Qingniao.Tests" />
   </ItemGroup>
 
 </Project>

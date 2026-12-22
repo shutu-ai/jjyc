@@ -1,0 +1,359 @@
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Threading;
+using Qingniao.Core.Identity;
+using Qingniao.Core.Logging;
+using Qingniao.LinkManager;
+using Qingniao.ViewerCore;
+using Qingniao.ViewerCore.Directory;
+
+namespace Qingniao.Viewer.Tray;
+
+/// <summary>
+/// GUI 宿主装配(M3A-T10,brief Consumes「宿主装配」):托盘(<see cref="TrayHost"/>)、询问客户端
+/// (<see cref="TrustPromptClient"/>)与询问弹窗(<see cref="ApprovalWindow"/>)、设备目录及其 R7 重建纪律的
+/// 唯一持有者。全部状态在 WPF UI 线程上汇合(客户端事件已由其构造线程的 SynchronizationContext 投递;
+/// 网卡变更事件经 Dispatcher 归队)。
+/// <para><b>R7(目录生命周期裁定)</b>:网卡变更 → 旧 <see cref="DeviceDirectory"/> 与其 mDNS 发现实例一并
+/// Dispose,<b>携新发现实例重建新目录</b>(库限制:发现实例 Stop→Start 静默失效,一律新建;devices.json 随新目录
+/// 重播种)。重建以信号量串行,失败只记 Error 不弃托盘。</para>
+/// <para><b>托盘状态输入</b>:服务可达性取自询问通道状态(T6 挂机连接);<b>会话中</b>与 <b>mesh 降级</b>当前无协议
+/// 来源(T7 无会话 / mesh 查询命令),输入保持 false,接线点 = <see cref="SetSessionActive"/> /
+/// <see cref="SetMeshDegraded"/>(T11/T12 或后续 T7 扩展接入)——映射本身已测试钉住(TrayStateResolverTests)。</para>
+/// <para><b>退出语义</b>:退出 = 关 GUI(托盘 / 询问通道 / 目录),<b>不停服务</b>(服务是独立进程,SCM 自管)。</para>
+/// </summary>
+internal sealed class GuiHost : IAsyncDisposable
+{
+    /// <summary>查看端(托盘)日志落点:控制台在 WinExe 形态不可见,双落点文件为主(%LocalAppData%\Qingniao\logs\viewer.log)。</summary>
+    public static readonly string ViewerLogPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Qingniao", "logs", "viewer.log");
+
+    /// <summary>本机服务身份目录(与被控端共用;Per 机身份,目录过滤只比它)。</summary>
+    private static readonly string ServiceIdentityDirectory = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Qingniao", "identity");
+
+    private static readonly ILog ComponentLog = Log.ForComponent("gui-host", ViewerLogPath);
+
+    private readonly Dispatcher _dispatcher;
+
+    private readonly TrustPromptClient _client;
+
+    private readonly TrayHost _tray;
+
+    private readonly SemaphoreSlim _directoryRebuild = new(1, 1);
+
+    private NetworkChangeSupervisor? _supervisor;
+
+    private MdnsDiscovery? _discovery;
+
+    private DeviceDirectory? _directory;
+
+    private string? _ownFingerprint;
+
+    private volatile bool _serviceReachable;
+
+    private bool _sessionActive;
+
+    private bool _meshDegraded;
+
+    private ApprovalWindow? _approvalWindow;
+
+    private Window? _deviceWindow;
+
+    private Window? _trustWindow;
+
+    private Window? _aboutWindow;
+
+    private int _disposed;
+
+    public GuiHost()
+    {
+        _dispatcher = Dispatcher.CurrentDispatcher; // 构造于 UI 线程(App.OnStartup)
+        _client = new TrustPromptClient(ComponentLog);
+        _client.PromptReceived += OnPromptReceived;
+        _client.ChannelStateChanged += OnChannelStateChanged;
+        _tray = new TrayHost(new TrayHostActions(
+            OpenDeviceList: OpenDeviceList,
+            OpenTrustManager: ShowTrustManager,
+            ShowAbout: ShowAbout,
+            ExitRequested: ExitRequested));
+    }
+
+    /// <summary>启动:托盘可见、询问通道开始挂机重连、设备目录装配(尽力而为,失败只记日志)。</summary>
+    public void Start()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        _tray.Start();
+        _client.Start();
+        StartDirectoryAssemblyQuietly();
+        UpdateTrayState();
+        ComponentLog.Info("[gui-host] 托盘宿主已启动(--tray);退出仅关 GUI,不停服务。");
+    }
+
+    /// <summary>托盘状态输入:会话中(安全攸关事实)。T11 会话视图接入;当前无来源,保持 false。</summary>
+    public void SetSessionActive(bool sessionActive)
+    {
+        _sessionActive = sessionActive;
+        UpdateTrayState();
+    }
+
+    /// <summary>托盘状态输入:mesh 降级(T5 状态)。当前无协议来源(T7 无 mesh 查询),保持 false;接线点留档。</summary>
+    public void SetMeshDegraded(bool meshDegraded)
+    {
+        _meshDegraded = meshDegraded;
+        UpdateTrayState();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        CloseWindow(ref _aboutWindow);
+        CloseWindow(ref _trustWindow);
+        CloseWindow(ref _deviceWindow);
+        CloseWindow(ref _approvalWindow);
+        _tray.Dispose();
+        await _client.DisposeAsync();
+        await DisposeDirectoryQuietlyAsync();
+        _supervisor?.Dispose();
+        _directoryRebuild.Dispose();
+        ComponentLog.Info("[gui-host] 托盘宿主已退出(GUI 关闭;服务不受影响)。");
+    }
+
+    // ------------------------------------------------------------ 询问弹窗
+
+    private void OnPromptReceived(object? sender, TrustPromptRequestEventArgs request)
+    {
+        // UI 线程(客户端已投递)。单会话闸保证同时只有一个询问;万一窗口滞留(如用户不答)而新询问先到:
+        // 保留在窗询问、忽略新询问(服务端按无应答拒绝)——不做弹窗排队,不互相覆盖
+        if (_approvalWindow is { IsLoaded: true })
+        {
+            ComponentLog.Warn($"[gui-host] 已有询问弹窗在窗,忽略新询问 {request.RequestId}(服务端将按无应答拒绝)。");
+            return;
+        }
+
+        CloseWindow(ref _approvalWindow);
+        _approvalWindow = new ApprovalWindow(_client, request);
+        _approvalWindow.Show();
+        ComponentLog.Info($"[gui-host] 询问弹窗已呈现:指纹 {request.Fingerprint},拟记名 {request.ProposedName},{request.TimeoutSeconds}s。");
+    }
+
+    private void OnChannelStateChanged(object? sender, TrustChannelStateEventArgs eventArgs)
+    {
+        _serviceReachable = eventArgs.State == TrustChannelState.Connected;
+        UpdateTrayState();
+    }
+
+    private void UpdateTrayState() => _tray.SetState(
+        TrayStateResolver.Resolve(_sessionActive, _meshDegraded, _serviceReachable));
+
+    // ------------------------------------------------------------ 菜单动作
+
+    private void ExitRequested() => _ = DisposeAndShutDownAsync();
+
+    private async Task DisposeAndShutDownAsync()
+    {
+        try
+        {
+            await DisposeAsync();
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            // 收尾异常不拦退出:目标状态(窗口 / 图标 / 通道不再活动)一致,如实留痕
+            ComponentLog.Error("[gui-host] 退出收尾异常(仍按退出处理)。", exception);
+        }
+        finally
+        {
+            Application.Current.Shutdown(0);
+        }
+    }
+
+    /// <summary>打开设备列表(M3A-T11 交付真窗;当前为占位说明窗)。菜单与二次启动激活共用本入口。</summary>
+    public void OpenDeviceList()
+    {
+        ComponentLog.Info("[gui-host] 打开设备列表(托盘菜单 / 二次启动激活)。");
+        if (FocusExisting(ref _deviceWindow))
+            return;
+
+        // M3A-T11 交付设备列表窗口(一键连接);本任务先把发现装配就绪(T4 目录 + 网卡变更重建)
+        _deviceWindow = CreateWindow("设备列表 — jjyc",
+            "设备列表窗口在 M3A-T11 交付:此处将列出发现的设备并一键连接。\n\n"
+            + "本版托盘已装配设备发现(网卡变更自动重建 mDNS 实例),数据通路已就绪。");
+        _deviceWindow.Show();
+    }
+
+    private void ShowTrustManager()
+    {
+        if (FocusExisting(ref _trustWindow))
+            return;
+
+        // M3A-T12 交付信任管理界面(撤销 / 解除拉黑 / 改名,经 T7 管道命令)
+        _trustWindow = CreateWindow("信任管理 — jjyc",
+            "信任管理界面在 M3A-T12 交付:撤销、解除拉黑与改名将经服务端 T7 管道命令完成。\n\n"
+            + "当前版本的信任决策入口是连接请求弹窗(允许 / 拒绝)。");
+        _trustWindow.Show();
+    }
+
+    private void ShowAbout()
+    {
+        if (FocusExisting(ref _aboutWindow))
+            return;
+
+        var fingerprintText = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) };
+        var panel = new StackPanel { Margin = new Thickness(24) };
+        panel.Children.Add(new TextBlock { FontWeight = FontWeights.Bold, Text = "jjyc(去中心化 Windows 远程控制)" });
+        panel.Children.Add(new TextBlock { Margin = new Thickness(0, 8, 0, 0), Text = $"版本:{typeof(GuiHost).Assembly.GetName().Version}" });
+        panel.Children.Add(new TextBlock { Margin = new Thickness(0, 8, 0, 0), Text = "查看端身份指纹(本机,per 用户):" });
+        panel.Children.Add(fingerprintText);
+        panel.Children.Add(new TextBlock
+        {
+            Margin = new Thickness(0, 8, 0, 0),
+            Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x66, 0x66, 0x66)),
+            TextWrapping = TextWrapping.Wrap,
+            Text = "指纹是设备的唯一标识;对端批准本机前会在弹窗中核对此串。",
+        });
+        _aboutWindow = new Window
+        {
+            Title = "关于 — jjyc",
+            SizeToContent = SizeToContent.WidthAndHeight,
+            WindowStartupLocation = WindowStartupLocation.CenterScreen,
+            ResizeMode = ResizeMode.NoResize,
+            Content = panel,
+        };
+        _aboutWindow.Show();
+        _ = LoadViewerFingerprintAsync(fingerprintText);
+    }
+
+    /// <summary>取查看端(per 用户)身份指纹填入关于窗;失败如实显示,不静默。</summary>
+    private async Task LoadViewerFingerprintAsync(TextBlock target)
+    {
+        try
+        {
+            var fingerprint = await Task.Run(() => ViewerIdentity.Load().Fingerprint);
+            target.Text = fingerprint;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            ComponentLog.Error("[gui-host] 查看端身份读取失败(关于窗如实显示)。", exception);
+            target.Text = $"读取失败:{exception.Message}";
+        }
+    }
+
+    private static bool FocusExisting<TWindow>(ref TWindow? window) where TWindow : Window
+    {
+        if (window is { IsLoaded: true })
+        {
+            window.Activate();
+            return true;
+        }
+
+        CloseWindow(ref window);
+        return false;
+    }
+
+    private static Window CreateWindow(string title, string message) => new()
+    {
+        Title = title,
+        Width = 420,
+        SizeToContent = SizeToContent.Height,
+        WindowStartupLocation = WindowStartupLocation.CenterScreen,
+        ResizeMode = ResizeMode.NoResize,
+        Content = new TextBlock { Margin = new Thickness(24), TextWrapping = TextWrapping.Wrap, Text = message },
+    };
+
+    private static void CloseWindow<TWindow>(ref TWindow? window) where TWindow : Window
+    {
+        if (window is not { IsLoaded: true })
+        {
+            window = null;
+            return;
+        }
+
+        try
+        {
+            window.Close();
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            ComponentLog.Warn($"[gui-host] 窗口 {window.Title} 关闭失败:{exception.Message}。");
+        }
+
+        window = null;
+    }
+
+    // ------------------------------------------------------------ 设备目录装配(R7:一律新建,不 Stop→Start)
+
+    private void StartDirectoryAssemblyQuietly()
+    {
+        try
+        {
+            _ownFingerprint = new IdentityStore(ServiceIdentityDirectory, ComponentLog).GetOrCreate().Fingerprint;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            // 服务身份损坏(fail-closed 档):目录停摆但不弃托盘——发现服务于设备列表(T11),询问弹窗不依赖它
+            ComponentLog.Error("[gui-host] 本机服务身份读取失败,设备目录不装配(信任询问不受影响)。", exception);
+            return;
+        }
+
+        _supervisor = new NetworkChangeSupervisor();
+        _supervisor.NetworkChanged += OnNetworkChanged;
+        _supervisor.StartAsync();
+        _ = RebuildDirectoryAsync();
+        ComponentLog.Info($"[gui-host] 设备目录已装配(自身指纹 {_ownFingerprint}),网卡变更将重建 mDNS 实例。");
+    }
+
+    private void OnNetworkChanged(object? sender, EventArgs e) =>
+        _ = _dispatcher.InvokeAsync(async () => await RebuildDirectoryAsync());
+
+    /// <summary>R7 重建:Dispose 旧目录与旧发现实例,携<b>新</b>发现实例构造<b>新</b>目录(禁 Stop→Start 复用)。串行化。</summary>
+    private async Task RebuildDirectoryAsync()
+    {
+        if (_ownFingerprint is null)
+            return;
+
+        await _directoryRebuild.WaitAsync();
+        try
+        {
+            await DisposeDirectoryQuietlyAsync();
+
+            var discovery = new MdnsDiscovery();
+            var directory = new DeviceDirectory(
+                discovery,
+                TimeProvider.System,
+                new DeviceStore(DeviceStore.DefaultFilePath),
+                _ownFingerprint);
+            directory.StartAsync(); // 先订阅 PeerFound,再启动发现:不丢首波通告
+            await discovery.StartAsync();
+            _discovery = discovery;
+            _directory = directory;
+            ComponentLog.Info("[gui-host] 设备目录已(重)建:新 mDNS 发现实例就位。");
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            // 重建失败(组播不可用等):目录停摆但不弃托盘,下次网卡变更再试
+            ComponentLog.Error("[gui-host] 设备目录重建失败(下次网卡变更再试)。", exception);
+        }
+        finally
+        {
+            _directoryRebuild.Release();
+        }
+    }
+
+    private async Task DisposeDirectoryQuietlyAsync()
+    {
+        if (_directory is not null)
+        {
+            await _directory.DisposeAsync();
+            _directory = null;
+        }
+
+        if (_discovery is not null)
+        {
+            await _discovery.DisposeAsync();
+            _discovery = null;
+        }
+    }
+}

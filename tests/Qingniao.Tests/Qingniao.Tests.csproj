@@ -4,6 +4,11 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
+    <!-- M3A-T10:自 net10.0 升到 net10.0-windows——托盘逻辑件(TrustPromptClient / StartupLauncher / SingleInstanceGuard)
+         按任务简报落在 Qingniao.Viewer(net10.0-windows,WinExe)工程,本工程须直接引用它;net10.0 引用 net10.0-windows
+         会报 NU1201,故整工程随切。被引各库工程(Core/Service/SessionHelper/ViewerCore/LinkManager 均为 net10.0)从
+         net10.0-windows 引用完全兼容;全量回归即验证无行为漂移。 -->
+    <TargetFramework>net10.0-windows</TargetFramework>
   </PropertyGroup>
 
   <ItemGroup>
@@ -25,6 +30,9 @@
     <ProjectReference Include="..\..\src\Qingniao.SessionHelper\Qingniao.SessionHelper.csproj" />
     <!-- M2-T9:主控端核心(ViewClient / MF 解码 / 呈现 / 延迟计量)的单元测试落在本工程 -->
     <ProjectReference Include="..\..\src\Qingniao.ViewerCore\Qingniao.ViewerCore.csproj" />
+    <!-- M3A-T10:托盘逻辑件(TrustPromptClient / StartupLauncher / SingleInstanceGuard / 托盘状态映射)落主控端工程,
+         逻辑部分经 InternalsVisibleTo 直测;WPF 窗口 / 托盘图标仍为手工冒烟(测试不拉起 WPF 应用) -->
+    <ProjectReference Include="..\..\src\Qingniao.Viewer\Qingniao.Viewer.csproj" />
   </ItemGroup>
 
   <!-- 测试资产随生成输出落地(规范向量 JSON 等测试在运行期按 AppContext.BaseDirectory 读取) -->
