@@ -18,8 +18,8 @@ namespace Qingniao.Core.Transport;
 [SupportedOSPlatform("windows")]
 public static class QuicSessionClient
 {
-    /// <summary>连接被控端并完成握手 + 协商,返回已认证会话。</summary>
-    public static async Task<AuthenticatedSession> ConnectAsync(
+    /// <summary>连接被控端并完成握手 + 协商,返回已认证会话(精确钉扎形:期望指纹逐字比对)。</summary>
+    public static Task<AuthenticatedSession> ConnectAsync(
         EndPoint remoteEndPoint,
         NodeIdentity identity,
         string expectedRemoteFingerprint,
@@ -27,10 +27,40 @@ public static class QuicSessionClient
     {
         ArgumentNullException.ThrowIfNull(remoteEndPoint);
         ArgumentNullException.ThrowIfNull(identity);
-        if (remoteEndPoint is not IPEndPoint endPoint)
-            throw new ArgumentException("QUIC 远端点须为 IPEndPoint(System.Net.Quic 不支持 DnsEndPoint)。", nameof(remoteEndPoint));
         var expected = NoiseFingerprint.Normalize(expectedRemoteFingerprint, nameof(expectedRemoteFingerprint));
+        return ConnectAsyncCore(ToIPEndPoint(remoteEndPoint), identity, new NoiseInitiatorOptions(expected, null), cancellationToken);
+    }
 
+    /// <summary>
+    /// 连接被控端并完成握手 + 协商(M3A-T8 校验模式形):<paramref name="options"/> 携带
+    /// <see cref="NoiseInitiatorOptions.ExpectedFingerprint"/>(精确钉扎)或
+    /// <see cref="NoiseInitiatorOptions.VerifyFingerprint"/>(免预置指纹:握手尾段以对端实测指纹调用回调,
+    /// false = 握手失败并断链)。会话确立路径与精确钉扎形完全一致(握手 → 流建立 → Hello),仅校验点替换;
+    /// 失败语义亦一致:任何失败都不产出可用会话(握手失败沿既有链关闭连接,无半成品)。
+    /// </summary>
+    public static Task<AuthenticatedSession> ConnectAsync(
+        EndPoint remoteEndPoint,
+        NodeIdentity identity,
+        NoiseInitiatorOptions options,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(remoteEndPoint);
+        ArgumentNullException.ThrowIfNull(identity);
+        ArgumentNullException.ThrowIfNull(options);
+        return ConnectAsyncCore(ToIPEndPoint(remoteEndPoint), identity, options, cancellationToken);
+    }
+
+    /// <summary>QUIC 远端点种类校验(System.Net.Quic 不支持 DnsEndPoint)。</summary>
+    private static IPEndPoint ToIPEndPoint(EndPoint remoteEndPoint) =>
+        remoteEndPoint as IPEndPoint
+        ?? throw new ArgumentException("QUIC 远端点须为 IPEndPoint(System.Net.Quic 不支持 DnsEndPoint)。", nameof(remoteEndPoint));
+
+    private static async Task<AuthenticatedSession> ConnectAsyncCore(
+        IPEndPoint endPoint,
+        NodeIdentity identity,
+        NoiseInitiatorOptions options,
+        CancellationToken cancellationToken)
+    {
         QuicConnection? connection = null;
         QuicStream? controlStream = null;
         SessionCrypto? crypto = null;
@@ -40,7 +70,7 @@ public static class QuicSessionClient
             connection = await QuicConnection.ConnectAsync(CreateClientOptions(endPoint), cancellationToken);
             controlStream = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken);
             // 以不落盘的包装交给握手:本端指纹不匹配时握手自行拒绝,Dispose 不产生流级 FIN,对端经连接级关闭感知(见载体侧 HandshakeOnlyStream)
-            crypto = await NoiseHandshake.InitiatorAsync(new HandshakeOnlyStream(controlStream), identity, expected, cancellationToken);
+            crypto = await NoiseHandshake.InitiatorAsync(new HandshakeOnlyStream(controlStream), identity, options, cancellationToken);
 
             session = new AuthenticatedSession(crypto, connection, controlStream);
             await session.InitializeInitiatorStreamsAsync(cancellationToken);

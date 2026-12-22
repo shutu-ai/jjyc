@@ -29,6 +29,30 @@ public sealed class IdentityRejectedException : Exception
     public string Fingerprint { get; }
 }
 
+/// <summary>
+/// 发起方免预置指纹模式(<see cref="NoiseInitiatorOptions.VerifyFingerprint"/>):对端<b>实测指纹未通过发起方校验回调</b>。
+/// 语义同 <see cref="IdentityRejectedException"/>(不重试):握手失败、连接关闭、会话不确立。
+/// 与其区别:对端身份已经握手验签为真(实测指纹可信),只是本端策略(回调 / 钉扎裁决)拒绝该指纹;
+/// <see cref="Fingerprint"/> 为对端实测指纹(公开标识,供日志与 GUI 呈现)。
+/// </summary>
+public sealed class NoiseFingerprintMismatchException : Exception
+{
+    public NoiseFingerprintMismatchException(string message, string fingerprint)
+        : base(message)
+    {
+        Fingerprint = fingerprint;
+    }
+
+    public NoiseFingerprintMismatchException(string message, string fingerprint, Exception? innerException)
+        : base(message, innerException)
+    {
+        Fingerprint = fingerprint;
+    }
+
+    /// <summary>未通过校验的对端实测指纹(16 个小写 hex 字符)。</summary>
+    public string Fingerprint { get; }
+}
+
 /// <summary>握手 split 得到的两方向传输主密钥(各 32 字节):c1 = 发起方→响应方,c2 = 响应方→发起方(规范 §5.2)。</summary>
 internal readonly record struct NoiseTransportKeys(byte[] InitiatorToResponder, byte[] ResponderToInitiator);
 
@@ -115,6 +139,46 @@ public static class NoiseHandshake
         return RunAsync(
             transport, isInitiator: true, identity.X25519StaticPrivate,
             new Ed25519IdentityBinding(identity, [expected]), cancellationToken);
+    }
+
+    /// <summary>
+    /// 发起方握手(校验模式重载,M3A-T8):<paramref name="options"/> 携带二者其一(恰给其一,入口复查——
+    /// <c>with</c> 表达式可绕过构造校验)。
+    /// <list type="bullet">
+    /// <item><see cref="NoiseInitiatorOptions.ExpectedFingerprint"/>:精确钉扎,与既有字符串重载同式
+    /// (期望指纹不符抛 <see cref="IdentityRejectedException"/>)。</item>
+    /// <item><see cref="NoiseInitiatorOptions.VerifyFingerprint"/>:免预置指纹——读毕第 2 条消息、对端静态密钥
+    /// 已验签为真后,以实测指纹调用回调;false 抛 <see cref="NoiseFingerprintMismatchException"/>。</item>
+    /// </list>
+    /// <para><b>校验点位置(两种模式一致,earliest-safe)</b>:都在收到响应消息 2、验出对端身份之后,<b>发出第 3 条
+    /// 消息之前</b>——被拒对端拿不到发起方静态密钥与身份绑定,自身身份不泄露给不可信对端;失败沿既有握手失败链
+    /// 关闭传输,无半成品会话。回调异常原样上抛并断链(与响应方准入谓词同纪律)。</para>
+    /// </summary>
+    /// <exception cref="ArgumentException"><paramref name="options"/> 的两种模式同时给出或都不给。</exception>
+    /// <exception cref="IdentityRejectedException">精确钉扎模式:响应方指纹与期望不符。</exception>
+    /// <exception cref="NoiseFingerprintMismatchException">免预置模式:校验回调对实测指纹返回 false。</exception>
+    /// <exception cref="NoiseProtocolException">握手消息认证 / 结构非法、对端中途关闭、响应方签名无效。</exception>
+    public static Task<SessionCrypto> InitiatorAsync(
+        Stream transport,
+        NodeIdentity identity,
+        NoiseInitiatorOptions options,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(transport);
+        ArgumentNullException.ThrowIfNull(identity);
+        ArgumentNullException.ThrowIfNull(options);
+        NoiseInitiatorOptions.ValidateExactlyOne(options.ExpectedFingerprint, options.VerifyFingerprint);
+        if (options.ExpectedFingerprint is { } expectedFingerprint)
+            return InitiatorAsync(transport, identity, expectedFingerprint, cancellationToken);
+
+        var verifyFingerprint = options.VerifyFingerprint!;
+        return RunAsync(
+            transport, isInitiator: true, identity.X25519StaticPrivate,
+            new Ed25519IdentityBinding(identity, measuredFingerprint => verifyFingerprint(measuredFingerprint)
+                ? true
+                : throw new NoiseFingerprintMismatchException(
+                    $"对端实测指纹 {measuredFingerprint} 未通过发起方校验(免预置指纹模式),拒绝握手并关闭连接。",
+                    measuredFingerprint)), cancellationToken);
     }
 
     /// <summary>

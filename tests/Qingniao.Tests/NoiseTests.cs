@@ -652,4 +652,116 @@ public class NoiseTests
             peer.Dispose();
         }
     }
+
+    // ---------------------------------------------------------------- 发起方校验模式(M3A-T8,免预置指纹)
+
+    // (a) 免预置指纹:verifier 以对端实测指纹被调用(true)→ 会话确立,双方 RemoteFingerprint 一致;
+    //     校验点在第 3 条消息之前——verifier 已收到实测指纹后才发出自身静态密钥(WriteSizes = [32, 160])。
+    [Fact]
+    public async Task InitiatorVerifyFingerprint_True_EstablishesSession_VerifierSeesMeasuredFingerprint()
+    {
+        var (initiatorTransport, responderTransport) = CreatePipePair();
+        var initiatorIdentity = NewIdentity();
+        var responderIdentity = NewIdentity();
+        var verifiedFingerprints = new List<string>();
+        try
+        {
+            var initiatorTask = NoiseHandshake.InitiatorAsync(
+                initiatorTransport,
+                initiatorIdentity,
+                new NoiseInitiatorOptions(null, fingerprint =>
+                {
+                    verifiedFingerprints.Add(fingerprint);
+                    return true;
+                }),
+                CancellationToken.None);
+            var responderTask = NoiseHandshake.ResponderAsync(
+                responderTransport, responderIdentity, [initiatorIdentity.Fingerprint], CancellationToken.None);
+
+            var sessions = await Within(Task.WhenAll(initiatorTask, responderTask));
+            Assert.Equal([responderIdentity.Fingerprint], verifiedFingerprints); // 恰一次、实为对端实测指纹
+            Assert.Equal(responderIdentity.Fingerprint, sessions[0].RemoteFingerprint);
+            Assert.Equal(initiatorIdentity.Fingerprint, sessions[1].RemoteFingerprint);
+            Assert.Equal(new[] { 32, 160 }, initiatorTransport.WriteSizes); // 第 3 条消息在校验通过后才发出
+
+            await sessions[0].DisposeAsync();
+            await sessions[1].DisposeAsync();
+        }
+        finally
+        {
+            initiatorTransport.Dispose();
+            responderTransport.Dispose();
+        }
+    }
+
+    // (b) verifier false → NoiseFingerprintMismatchException(携带实测指纹,语义同 IdentityRejectedException:
+    //     不重试);校验点在第 3 条消息之前,自身静态密钥不泄露(WriteSizes 只剩第 1 条 [32]);发起方传输被握手层
+    //     关闭,响应方读侧 EOF 握手失败——无任何一侧确立半成品会话。
+    [Fact]
+    public async Task InitiatorVerifyFingerprint_False_ThrowsFingerprintMismatch_NoHalfSession()
+    {
+        var (initiatorTransport, responderTransport) = CreatePipePair();
+        var initiatorIdentity = NewIdentity();
+        var responderIdentity = NewIdentity();
+        try
+        {
+            var initiatorTask = NoiseHandshake.InitiatorAsync(
+                initiatorTransport, initiatorIdentity, new NoiseInitiatorOptions(null, _ => false), CancellationToken.None);
+            var responderTask = NoiseHandshake.ResponderAsync(
+                responderTransport, responderIdentity, [initiatorIdentity.Fingerprint], CancellationToken.None);
+
+            var rejected = await Within(Assert.ThrowsAsync<NoiseFingerprintMismatchException>(() => initiatorTask));
+            Assert.Equal(responderIdentity.Fingerprint, rejected.Fingerprint);
+            Assert.Contains(responderIdentity.Fingerprint, rejected.Message, StringComparison.Ordinal);
+            Assert.Equal(new[] { 32 }, initiatorTransport.WriteSizes); // 第 3 条消息未发出:自身身份未泄露
+
+            var failure = await Within(Assert.ThrowsAsync<NoiseProtocolException>(() => responderTask));
+            Assert.IsType<EndOfStreamException>(failure.InnerException);
+            await AssertDisposedAsync(initiatorTransport); // 握手失败链:传输已被关闭,无半成品
+            await AssertDisposedAsync(responderTransport);
+        }
+        finally
+        {
+            initiatorTransport.Dispose();
+            responderTransport.Dispose();
+        }
+    }
+
+    // (c) ExpectedFingerprint 与 VerifyFingerprint 恰给其一:同给 / 都不给 → ArgumentException(构造时即拒绝);
+    //     with 表达式可绕过构造校验(属性逐个复制),故 InitiatorAsync 入口复查同规则。
+    [Fact]
+    public void InitiatorOptions_RequiresExactlyOneMode()
+    {
+        var identity = NewIdentity();
+        Func<string, bool> verifier = _ => true;
+
+        var exact = new NoiseInitiatorOptions(identity.Fingerprint, null);
+        Assert.Equal(identity.Fingerprint, exact.ExpectedFingerprint);
+        Assert.Null(exact.VerifyFingerprint);
+
+        var verified = new NoiseInitiatorOptions(null, verifier);
+        Assert.Null(verified.ExpectedFingerprint);
+        Assert.Same(verifier, verified.VerifyFingerprint);
+
+        Assert.Throws<ArgumentException>(() => new NoiseInitiatorOptions(identity.Fingerprint, verifier));
+        Assert.Throws<ArgumentException>(() => new NoiseInitiatorOptions(null, null));
+
+        // 绕过构造校验的实例(如 with 表达式)在握手入口被拒绝,任何网络 I/O 之前
+        var bypassed = exact with { VerifyFingerprint = verifier };
+        var (transport, peer) = CreatePipePair();
+        try
+        {
+            // 包装为 Action:公共入口非 async,入参异常在任何 I/O 之前同步抛出
+            void Initiate(Stream stream, NodeIdentity node, NoiseInitiatorOptions options) =>
+                _ = NoiseHandshake.InitiatorAsync(stream, node, options, CancellationToken.None);
+
+            Assert.Throws<ArgumentException>(() => Initiate(transport, identity, bypassed));
+            Assert.Empty(transport.WriteSizes);
+        }
+        finally
+        {
+            transport.Dispose();
+            peer.Dispose();
+        }
+    }
 }

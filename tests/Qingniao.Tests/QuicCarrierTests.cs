@@ -476,6 +476,68 @@ public class QuicCarrierTests
         }
     }
 
+    // ---------------------------------------------------------------- (M3A-T8)发起方免预置指纹(真实回环 QUIC)
+
+    /// <summary>
+    /// (a) 发起方校验模式(verifier true):真实回环 QUIC 上,免预置指纹连接确立会话——verifier 恰收到被控端
+    /// 实测指纹一次,会话可用(握手 + Hello 已走完),双方 RemoteFingerprint 各自一致。
+    /// </summary>
+    [Fact]
+    public async Task InitiatorVerifyFingerprint_True_OverRealQuic_EstablishesSession()
+    {
+        var clientIdentity = NoiseTestSupport.NewIdentity();
+        var serverIdentity = NoiseTestSupport.NewIdentity();
+        await using var server = new QuicSessionServer(
+            new IPEndPoint(IPAddress.Loopback, 0), serverIdentity, [clientIdentity.Fingerprint]);
+        var endPoint = await NoiseTestSupport.Within(server.WaitForListenAsync());
+        var serverAccept = NoiseTestSupport.Within(server.AcceptAsync(CancellationToken.None));
+
+        var verifiedFingerprints = new List<string>();
+        var client = await NoiseTestSupport.Within(QuicSessionClient.ConnectAsync(
+            endPoint,
+            clientIdentity,
+            new NoiseInitiatorOptions(null, fingerprint =>
+            {
+                verifiedFingerprints.Add(fingerprint);
+                return true;
+            }),
+            CancellationToken.None));
+        var serverSession = await serverAccept;
+
+        Assert.Equal([serverIdentity.Fingerprint], verifiedFingerprints); // 恰一次、实为被控端实测指纹
+        Assert.Equal(serverIdentity.Fingerprint, client.Crypto.RemoteFingerprint);
+        Assert.Equal(clientIdentity.Fingerprint, serverSession.Crypto.RemoteFingerprint);
+
+        await client.DisposeAsync();
+        await serverSession.DisposeAsync();
+        await server.DisposeAsync();
+    }
+
+    /// <summary>
+    /// (b) 发起方校验模式(verifier false):NoiseFingerprintMismatchException 上抛(携带实测指纹,不重试);
+    /// 客户端连接被关闭(校验点在第 3 条消息之前,自身身份未泄露),被控端握手读到连接关闭而失败、
+    /// 连接自行收口——任何一侧都不产出可用会话(无半成品)。
+    /// </summary>
+    [Fact]
+    public async Task InitiatorVerifyFingerprint_False_OverRealQuic_BothSidesClean_NoSession()
+    {
+        var clientIdentity = NoiseTestSupport.NewIdentity();
+        var serverIdentity = NoiseTestSupport.NewIdentity();
+        await using var server = new QuicSessionServer(
+            new IPEndPoint(IPAddress.Loopback, 0), serverIdentity, [clientIdentity.Fingerprint]);
+        var endPoint = await NoiseTestSupport.Within(server.WaitForListenAsync());
+        var serverAccept = NoiseTestSupport.Within(server.AcceptAsync(CancellationToken.None));
+
+        var clientFailure = await Assert.ThrowsAsync<NoiseFingerprintMismatchException>(() =>
+            NoiseTestSupport.Within(QuicSessionClient.ConnectAsync(
+                endPoint, clientIdentity, new NoiseInitiatorOptions(null, _ => false), CancellationToken.None)));
+        Assert.Equal(serverIdentity.Fingerprint, clientFailure.Fingerprint);
+
+        await Assert.ThrowsAsync<QuicException>(() => serverAccept); // 被控端:连接被发起方关闭,握手失败且无会话产出
+
+        await server.DisposeAsync();
+    }
+
     /// <summary>
     /// 会话对夹具(与 CarrierReverseDirectionTests 共用):临时身份 + 回环端口 0(临时端口),测试结束统一释放。
     /// </summary>
