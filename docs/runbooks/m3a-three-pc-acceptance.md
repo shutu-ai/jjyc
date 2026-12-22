@@ -545,6 +545,7 @@ Get-Process Qingniao.Service,Qingniao.Viewer,yggdrasil,Qingniao.SessionHelper -E
 | 连接超时 / 不可达 | 被控端 `jjyc-session-quic` 规则;`sc query jjyc`;被控端 Degraded 与否(都可连,直连) | 补规则;起服务;核对端口被改配置的情况 |
 | 服务 Degraded,想恢复 Active | `service.log` 的 Degraded 横幅与 ygg 尾迹;mesh 底座三件(yggdrasil.exe / yggdrasilctl.exe / wintun.dll)是否齐——安装机在 `C:\Program Files\jjyc\tools\yggdrasil\`,脚本通道 / 开发机在仓库 `tools\yggdrasil\` | 补齐三件(v0.5.15)后 `sc stop jjyc; sc start jjyc`;B 类策略机属环境受限,Degraded + 直连是**合法形态** |
 | 服务起不来 | `service.log` / 事件日志(Application,来源 jjyc);典型 = 信任列表或身份文件损坏(fail-closed,错误含路径) | 从备份还原该文件;信任列表可删(全部对端回未知);身份密钥不可自动重生成——确要换新身份须人工删且对端重新信任 |
+| 助手日志累积 / 占盘 | `logs\helper\helper-<日期>.log` 按拉起日轮替但**无大小上限 / 自动清理**(与 service.log/viewer.log 的 5MB 截断不同) | 属预期形态;需要时人工删除旧日期文件(助手日志仅 stdout/stderr,不含屏幕内容) |
 | 手改 trust-list.json 不生效 | 服务是否未重启 | 无热重载:`sc stop jjyc; sc start jjyc` |
 | 撤销 / 拉黑后还能连 | 对端是否还在用旧 GUI 会话;文件是否真落盘 | 撤销即时生效语义以「新连接拒 + 活动会话终止」为准,复测并留日志 |
 | 托盘不自启(重启后) | HKCU Run 键在哪个账户 hive(`reg query`);登录账户是否 = 安装提权账户 | 跨账户提权安装的已知 hive 边界;该用户手动启动 GUI(接线缺口,如实记录) |

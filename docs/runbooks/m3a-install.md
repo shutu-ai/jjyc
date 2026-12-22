@@ -69,7 +69,7 @@ dir "%ProgramData%\Qingniao"   :: 首次启动后出现(身份/日志;全新机�
 | `C:\Program Files\jjyc\configs\sample.json` | 默认配置 | 安装期把 `yggdrasilExePath` 改写为绝对路径(SCM 把服务 CWD 置为 system32,相对路径会落空) |
 | `C:\Program Files\jjyc\tools\yggdrasil\` | `yggdrasil.exe` / `yggdrasilctl.exe` / `wintun.dll` | mesh 底座;**构建机没有该目录时安装包不含它**(服务以 Degraded 运行,§3) |
 | `C:\Program Files\jjyc\viewer\` | `Qingniao.Viewer.exe` + 运行库 | 查看端(托盘/GUI/无窗复测) |
-| `%ProgramData%\Qingniao\` | 身份、信任列表、`logs\service.log`、`logs\helper-*.log` | 服务身份(per 机);**卸载/升级不删除** |
+| `%ProgramData%\Qingniao\` | 身份、信任列表、`logs\service.log`、`logs\helper\helper-*.log` | 服务身份(per 机);**卸载/升级不删除** |
 | `%LocalAppData%\Qingniao\` | 查看端设备目录 `devices.json` | 查看端用户身份(per 用户);**卸载/升级不删除** |
 
 ## 3. 服务状态语义:Degraded 是「可用降级」

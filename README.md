@@ -439,7 +439,8 @@ mesh 兜底逐候选试连,状态条如实显示实际路径(`LAN IPv4 直连` /
 
 - **服务 `jjyc`**(SCM):`C:\Program Files\jjyc\Qingniao.Service.exe --service`,开机自启;
   失败约 10 秒后 SCM 自动拉回。日志 `%ProgramData%\Qingniao\logs\service.log`(5MB 截断),
-  助手日志 `logs\helper-<日期>.log`;启动失败排障看它 + Windows 事件日志(Application,来源 jjyc)。
+  助手日志 `logs\helper\helper-<日期>.log`(按拉起日轮替,**无大小上限 / 自动清理**——长期累积属预期,
+  需要时人工删除旧日期文件);启动失败排障看它 + Windows 事件日志(Application,来源 jjyc)。
 - **托盘**(查看端 GUI,`viewer\Qingniao.Viewer.exe --tray`,HKCU Run 自启):每约 5 秒向服务
   问询一次状态,四态如实着色:
 
