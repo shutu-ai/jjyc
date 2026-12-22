@@ -147,7 +147,11 @@ public class TrustBrokerTests
 
         Assert.True(await asking);
         Assert.Contains(log.Warnings, line => line.Contains("回落", StringComparison.Ordinal));
-        Assert.Contains(log.Warnings, line => line.Contains("批准", StringComparison.Ordinal) && line.Contains(FingerprintA, StringComparison.Ordinal));
+        Assert.Contains(
+            log.Warnings,
+            line => line.Contains("批准", StringComparison.Ordinal)
+                && line.Contains(FingerprintA, StringComparison.Ordinal)
+                && line.Contains(CurrentUserSid().Value, StringComparison.Ordinal)); // #5:控制台兜底审计同样落应答方 SID
     }
 
     /// <summary>brief (d)(Review Focus 4):服务形态(HasConsole=false)下 attach 窗口内无托盘——立即按拒绝并记日志,不挂起。</summary>
@@ -207,7 +211,13 @@ public class TrustBrokerTests
         cancellation.Cancel(); // 协调器超时 / 查看端断开的等价物
 
         Assert.False(await asking);
-        Assert.Contains(log.Warnings, line => line.Contains("超时", StringComparison.Ordinal) && line.Contains(FingerprintA, StringComparison.Ordinal));
+        // #4:attach 已完成(询问已送达)的超时,审计须带「已连上但无应答」与应答方 SID,区别于「无人连上」
+        Assert.Contains(
+            log.Warnings,
+            line => line.Contains("超时", StringComparison.Ordinal)
+                && line.Contains("已连上但无应答", StringComparison.Ordinal)
+                && line.Contains(FingerprintA, StringComparison.Ordinal)
+                && line.Contains(CurrentUserSid().Value, StringComparison.Ordinal));
     }
 
     /// <summary>Review Focus 4(托盘崩溃变体):应答在途时托盘断开,服务形态立即按拒绝(通道不可用)了结,不悬挂。</summary>

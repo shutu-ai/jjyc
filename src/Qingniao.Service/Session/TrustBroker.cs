@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Security.Principal;
 using Qingniao.Core.Ipc;
 using Qingniao.Core.Logging;
 using Qingniao.Service.Ipc;
@@ -9,9 +10,10 @@ namespace Qingniao.Service.Session;
 /// <summary>
 /// 信任询问的生产实现(M3A-T6):把询问路由到交互用户 GUI(托盘),控制台退居兜底。
 /// <see cref="TrustPromptDelegate"/> 兼容——<see cref="SessionCoordinator"/> 的「询问缝」签名零改动,协调器无感。
-/// <para><b>流程</b>:询问发出(审计)→ 等托盘客户端连上 <see cref="TrustIpcServer"/> 管道(attach 窗口默认
-/// <see cref="DefaultAttachWindow"/>,可注入)→ 连上则经管道送询问等应答:requestId 相符的应答裁决本询问,
-/// requestId 不符的迟到 / 串线应答忽略,形状非法按协议违例处置;协调器超时照旧(取消令牌到点即按无应答了结)。</para>
+/// <para><b>流程</b>:询问发出(审计)→ 取用常驻监听(<see cref="TrustIpcServer"/>)已收下的托盘客户端,
+/// 或等新客户端在 attach 窗口内连上(默认 <see cref="DefaultAttachWindow"/>,可注入)→ 连上则经管道送询问等应答:
+/// requestId 相符的应答裁决本询问,requestId 不符的迟到 / 串线应答忽略,形状非法按协议违例处置;协调器超时照旧
+/// (取消令牌到点即按无应答了结)。</para>
 /// <para><b>兜底</b>(Review Focus 4):attach 窗口内无托盘客户端,或通道中途失效(托盘崩溃 / EOF / 协议违例 /
 /// 模拟复核失败):控制台形态(<see cref="DetectHasConsole"/>)回落 <see cref="ConsoleTrustPrompt"/>;
 /// 服务形态(HasConsole=false)<b>立即返回 false 并记日志</b>——不得挂起占住单会话闸,fail-closed。</para>
@@ -82,7 +84,7 @@ public sealed class TrustBroker
                 return await FallbackAsync(request, cancellationToken, $"attach 窗口({_attachWindow.TotalSeconds:0.###} 秒)内无托盘客户端连上");
             }
 
-            var timeoutSeconds = (int)Math.Round(request.Timeout.TotalSeconds);
+            var timeoutSeconds = Math.Max(1, (int)Math.Round(request.Timeout.TotalSeconds)); // 亚秒时限按 1 秒下发,不落入协议违例
             await client.WriteControlAsync(
                 TrustIpcServer.CreateRequestMessage(request.Fingerprint, request.ProposedDisplayName, timeoutSeconds, requestId),
                 cancellationToken);
@@ -108,7 +110,12 @@ public sealed class TrustBroker
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             // 协调器超时 / 查看端已断开:询问被放弃,按无应答拒绝(结局由协调器记录与告知)
-            _log.Warn($"[trust] 信任询问超时(无应答,或查看端已断开),按拒绝了结:指纹 {request.Fingerprint}。");
+            if (client is not null)
+                _log.Warn(
+                    $"[trust] 信任询问超时:托盘已连上但无应答(或查看端已断开),按拒绝了结:指纹 {request.Fingerprint}," +
+                    $"应答方 {client.ClientUserSid.Value}(pid={client.ClientProcessId})。");
+            else
+                _log.Warn($"[trust] 信任询问超时:attach 未完成即被放弃,无托盘连上,按拒绝了结:指纹 {request.Fingerprint}。");
             return false;
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
@@ -142,12 +149,15 @@ public sealed class TrustBroker
 
         _log.Warn($"[trust] {reason},回落控制台询问:指纹 {request.Fingerprint}。");
         var answer = await _consoleFallback.AskAsync(request, cancellationToken);
+        string consoleUser; // 控制台应答方 = 本进程所代表的本机用户(审计落 SID,与管道应答同口径)
+        using (var self = WindowsIdentity.GetCurrent())
+            consoleUser = self.User?.Value ?? "<未知>";
         if (answer)
-            _log.Warn($"[trust] 控制台应答:批准,指纹 {request.Fingerprint}(控制台兜底)。");
+            _log.Warn($"[trust] 控制台应答:批准,指纹 {request.Fingerprint},应答方 {consoleUser}(控制台兜底)。");
         else if (cancellationToken.IsCancellationRequested)
             _log.Warn($"[trust] 控制台无应答(超时,或查看端已断开),按拒绝了结:指纹 {request.Fingerprint}。");
         else
-            _log.Warn($"[trust] 控制台应答:拒绝,指纹 {request.Fingerprint}(控制台兜底)。");
+            _log.Warn($"[trust] 控制台应答:拒绝,指纹 {request.Fingerprint},应答方 {consoleUser}(控制台兜底)。");
         return answer;
     }
 

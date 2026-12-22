@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Win32.SafeHandles;
 using Qingniao.Core.Ipc;
@@ -17,10 +18,11 @@ namespace Qingniao.Tests;
 /// <see cref="HelperPipeTestClient"/>;测试进程即 dev 形态下的「本机交互登录用户」)。
 /// <list type="bullet">
 /// <item><b>管道名与 DACL</b>:<c>qingniao-tray-control</c> 固定;DACL = SYSTEM + Administrators + Interactive,禁继承。</item>
-/// <item><b>应答主体核验</b>(无 PID 钉扎,托盘是任意用户进程):连接时核验客户端进程令牌用户 SID ∈ 允许集合;
-///   同机其他用户与 SYSTEM(不代答,审批修订)一律拒绝并计数,管道继续监听;首条消息后的模拟复核由复用的
-///   <see cref="HelperConnection"/> 既有逻辑承担(TrustBrokerTests 的真实往返路径走到)。</item>
-/// <item><b>应答主体解析</b>:WTS 活动会话用户(服务形态)→ 当前进程用户(dev 形态回落)→ SYSTEM 上空集合(无人可应答)。</item>
+/// <item><b>应答主体核验</b>(无 PID 钉扎,托盘是任意用户进程):常驻接受循环(名称常驻,提示间隙不留空窗)
+///   在连接时核验客户端进程令牌用户 SID ∈ 允许集合;同机其他用户与 SYSTEM(不代答,审批修订)一律拒绝并计数;
+///   首条消息后的模拟复核由复用的 <see cref="HelperConnection"/> 既有逻辑承担(本文件含匿名 SQOS 的复核失败用例)。</item>
+/// <item><b>应答主体解析</b>(每询问 / 每连接即时解析,不随构造冻结):WTS 活动会话用户(服务形态)→ 当前进程用户
+///   (dev 形态回落,须为交互登录令牌)→ 空集合(SYSTEM 上无活动会话,或非交互令牌:无人可应答)。</item>
 /// <item><b>协议形状</b>:trust-request / trust-answer JSON 行,v / requestId / approved 字段与迟到应答的分类。</item>
 /// </list>
 /// 所有等待带上限;管道流一律显式释放。
@@ -57,14 +59,11 @@ public class TrustIpcTests
     [Fact]
     public async Task Dacl_OnRealPipe_GrantsFullControlToSystemAdministratorsInteractive_WithoutInheritance()
     {
-        // 应答主体核验集合与 DACL 解耦:DACL 恒为 SYSTEM + Administrators + Interactive(内核第一道闸,任意交互用户可打开),
-        // 谁能「应答」由连接时的进程令牌用户 SID 核验决定(这里给一个不含本进程用户的核验集合以证明解耦)
-        var stranger = new SecurityIdentifier("S-1-5-21-1000000001-1000000002-1000000003-1337");
-        await using var server = new TrustIpcServer(NewPipeName(), [stranger], new CapturingLog());
+        // DACL 由 TrustIpcServer.CreatePipeDacl 单源给出(构造与常驻循环重建共用);在真实管道句柄上直读内核描述符断言。
+        // 名称常驻后监听实例随时在循环手里,不再从服务端实例取句柄,而是以同一份描述符自建管道(等价断言)。
+        await using var pipe = HelperPipeSecurity.CreateListeningPipe(NewPipeName(), TrustIpcServer.CreatePipeDacl());
 
-        var handle = server.ListeningHandleForTests;
-        Assert.NotNull(handle); // 无等待在途:监听实例仍在服务端
-        var descriptor = PipeSecurityReader.ReadDescriptor(handle);
+        var descriptor = PipeSecurityReader.ReadDescriptor(pipe.SafePipeHandle);
 
         Assert.Equal(ControlFlags.DiscretionaryAclPresent | ControlFlags.DiscretionaryAclProtected, // 禁继承:无 AutoInherited
             descriptor.ControlFlags & (ControlFlags.DiscretionaryAclPresent | ControlFlags.DiscretionaryAclProtected | ControlFlags.DiscretionaryAclAutoInherited));
@@ -87,10 +86,11 @@ public class TrustIpcTests
         var api = new FakeHelperProcessApi { WtsError = 0, TokenToReturn = token };
         using var self = WindowsIdentity.GetCurrent();
 
-        var answerers = TrustIpcServer.ResolveAllowedAnswererSids(api, SystemSid, new CapturingLog()); // 进程用户给 SYSTEM:证明走的是 WTS 令牌而非回落
+        var answerers = TrustIpcServer.ResolveAllowedAnswererSids(api, SystemSid, processTokenIsInteractive: false, out var source);
 
         var answer = Assert.Single(answerers);
         Assert.Equal(self.User, answer);
+        Assert.Contains("活动控制台会话用户", source); // 进程用户给 SYSTEM + 非交互:证明走的是 WTS 令牌而非回落
     }
 
     [Fact]
@@ -99,9 +99,10 @@ public class TrustIpcTests
         var api = new FakeHelperProcessApi { WtsError = 1008 }; // WTSQueryUserToken 不可用(dev 控制台形态,无 SE_TCB 特权)
         var processUser = CurrentUserSid();
 
-        var answerers = TrustIpcServer.ResolveAllowedAnswererSids(api, processUser, new CapturingLog());
+        var answerers = TrustIpcServer.ResolveAllowedAnswererSids(api, processUser, processTokenIsInteractive: true, out var source);
 
         Assert.Equal([processUser], answerers);
+        Assert.Contains("当前进程用户", source);
     }
 
     [Fact]
@@ -110,9 +111,22 @@ public class TrustIpcTests
         // 服务形态但无交互登录用户(登录界面):SYSTEM 不代答(审批修订)——空集合,任何客户端都被拒,询问一律失败关闭
         var api = new FakeHelperProcessApi { WtsError = 1367 }; // ERROR_NO_SUCH_LOGON_SESSION
 
-        var answerers = TrustIpcServer.ResolveAllowedAnswererSids(api, SystemSid, new CapturingLog());
+        var answerers = TrustIpcServer.ResolveAllowedAnswererSids(api, SystemSid, processTokenIsInteractive: false, out _);
 
         Assert.Empty(answerers);
+    }
+
+    [Fact]
+    public void ResolveAllowedAnswererSids_NonInteractiveProcessToken_AuthorizesNobody()
+    {
+        // WTS 不可用且当前进程令牌非交互登录(如跑在服务会话里的普通用户):非「本机交互登录用户」,无人可应答
+        var api = new FakeHelperProcessApi { WtsError = 1008 };
+        var processUser = CurrentUserSid();
+
+        var answerers = TrustIpcServer.ResolveAllowedAnswererSids(api, processUser, processTokenIsInteractive: false, out var source);
+
+        Assert.Empty(answerers);
+        Assert.Contains("非交互登录", source);
     }
 
     // ---------------------------------------------------------------- 连接时身份核验(无 PID 钉扎)
@@ -190,10 +204,51 @@ public class TrustIpcTests
         await server.DisposeAsync();
         await server.DisposeAsync(); // 幂等
 
-        // 在途等待随监听实例的释放而结束:表现为取消或「已释放」(取决于释放落在等待的哪一步),不得是超时
+        // 在途等待随释放而结束:表现为取消或「已释放」(取决于释放落在等待的哪一步),不得是超时
         var ended = await Assert.ThrowsAnyAsync<Exception>(() => waiting);
         Assert.True(ended is OperationCanceledException or ObjectDisposedException, ended.ToString());
         await Assert.ThrowsAsync<ObjectDisposedException>(() => server.WaitForClientAsync(Short, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ResidentListener_NameStaysRegistered_AfterClientsComeAndGo()
+    {
+        // 名称常驻:客户端连上并被取用、用毕断开后,管道名仍在注册——下一个客户端无须等服务端「重建监听」即可连上
+        var pipeName = NewPipeName();
+        await using var server = new TrustIpcServer(pipeName, [CurrentUserSid()], new CapturingLog());
+
+        var waiting = server.WaitForClientAsync(Short, CancellationToken.None);
+        await using (var first = await HelperPipeTestClient.ConnectAsync(pipeName, Short))
+        {
+            await using var connection = await Within(waiting);
+        } // 第一轮询问结束:服务端断开连接(用毕即断)
+
+        var second = server.WaitForClientAsync(Short, CancellationToken.None);
+        await using var secondClient = await HelperPipeTestClient.ConnectAsync(pipeName, Short);
+        await using var secondConnection = await Within(second);
+        Assert.Equal(0, server.RejectedClientCount);
+    }
+
+    [Fact]
+    public async Task ImpersonationRecheckFailure_TerminatesConnection_FailClosed()
+    {
+        // 双闸之二:连接时进程令牌核验对匿名 SQOS 无感(同用户进程令牌),首条消息后的模拟复核必须拒绝该连接,
+        // 且复核失败先于消息交付(fail-closed,M2-H 先例在信任管道上同样生效)
+        var pipeName = NewPipeName();
+        await using var server = new TrustIpcServer(pipeName, [CurrentUserSid()], new CapturingLog());
+
+        var waiting = server.WaitForClientAsync(Short, CancellationToken.None);
+        // TokenImpersonationLevel.Anonymous = 匿名 SQOS(服务端无法借该连接模拟出客户端身份;None = 未指定 = 默认可模拟)
+        using var anonymous = new NamedPipeClientStream(
+            ".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Anonymous);
+        await anonymous.ConnectAsync((int)Short.TotalMilliseconds);
+        await using var connection = await Within(waiting); // 连接时核验通过:匿名 SQOS 不改变进程令牌用户
+
+        var line = Encoding.UTF8.GetBytes("""{"type":"trust-answer","v":1,"requestId":"x","approved":true}""" + "\n");
+        await anonymous.WriteAsync(line, CancellationToken.None);
+
+        await Assert.ThrowsAsync<HelperIdentityException>(() => connection.ReadAsync(CancellationToken.None));
+        Assert.Equal(0, server.RejectedClientCount); // 复核失败属连接终止,不计入连接时核验的拒绝数
     }
 
     // ---------------------------------------------------------------- 协议形状

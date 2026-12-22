@@ -74,11 +74,11 @@ internal static class HelperPipeSecurity
 
     /// <summary>以显式安全描述符创建首个(也是唯一的)管道服务端实例并开始监听
     /// (信任管道 M3A-T6:DACL 主体与连接时核验的应答主体解耦,描述符单独给定)。</summary>
-    internal static NamedPipeServerStream CreateListeningPipe(string pipeName, PipeSecurity pipeSecurity) =>
+    internal static NamedPipeServerStream CreateListeningPipe(string pipeName, PipeSecurity pipeSecurity, int maxServerInstances = 1) =>
         NamedPipeServerStreamAcl.Create(
             pipeName,
             PipeDirection.InOut,
-            maxNumberOfServerInstances: 1,
+            maxServerInstances,
             PipeTransmissionMode.Byte,
             PipeOptions.Asynchronous,
             inBufferSize: InBufferBytes,

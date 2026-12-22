@@ -1,7 +1,9 @@
 using System.IO.Pipes;
 using System.Runtime.Versioning;
+using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.Json;
+using System.Threading.Channels;
 using Microsoft.Win32.SafeHandles;
 using Qingniao.Core.Ipc;
 using Qingniao.Core.Logging;
@@ -24,22 +26,31 @@ public enum TrustAnswerMatch
 /// <summary>
 /// 服务 ↔ 托盘的信任询问管道服务端(M3A-T6;管道名 <c>qingniao-tray-control</c>,固定):
 /// 信任询问的首选呈现通道——询问从服务控制台路由到交互用户 GUI(托盘),控制台自此退居兜底。
+/// <para><b>名称常驻,提示间隙不留空窗</b>(审查修复):常驻接受循环自构造起按 <see cref="ServiceIpcServer"/>
+/// 的取走 / 重建先例持续「建实例 → 等连接 → 核验 → 交付 → 重建」,管道名自启动到 <see cref="DisposeAsync"/>
+/// 始终注册——本机进程无法在询问间隙抢注同名管道冒充服务端(听端一侧的核验;客户端一侧对服务端 PID 的核验
+/// 归托盘实现,不在本类)。就绪槽位容量 1、最新者胜:重连的托盘在询问间隙排入,陈旧连接就地释放不堆积。</para>
 /// <para><b>管道 DACL</b>:SYSTEM + Administrators + Interactive 三条 FullControl 允许项,DACL 禁继承
 /// (经 <see cref="HelperPipeSecurity.BuildPipeSecurity"/>)。Interactive(任意交互登录会话)只负责让托盘进程
 /// 能在内核层打开管道;谁能「应答」由连接时的进程令牌用户 SID 核验收紧——两层解耦是刻意的:
 /// DACL 宽、核验严,被 DACL 放进来但不该应答的连接在核验层被拒、计数、落日志(审计可追溯)。</para>
 /// <para><b>连接时身份核验</b>(无 PID 钉扎——托盘是任意用户进程,不同于被钉死 PID 的会话助手):
 /// <see cref="HelperPipeSecurity.TryVerifyTrustClient"/> 读客户端进程令牌的用户 SID,必须属于允许应答主体集合。
-/// 集合按审批修订解析(<see cref="ResolveAllowedAnswererSids"/>):合法授权主体 = <b>本机交互登录用户</b>——
-/// 服务形态取 WTS 活动控制台会话用户,同机其他用户会话的 SID 因此被拒;dev 控制台形态回落当前进程用户;
-/// SYSTEM 上无活动会话时为空集合——<b>SYSTEM 不代答审批</b>,任何客户端都被拒,询问一律失败关闭。</para>
+/// 集合<b>不随构造冻结</b>:按 HelperLaunch 先例每询问 / 每连接即时解析(<see cref="ResolveAllowedAnswererSids"/>,
+/// 一次 WTS 查询的开销可忽略)——SCM 自启动的服务在用户尚未登录时启动、用户登录后无需重启即恢复应答能力;
+/// 快速用户切换随下一次询问生效。解析结果仅在变更或为空时记 Warn(不逐条刷屏):合法授权主体 =
+/// <b>本机交互登录用户</b>——服务形态取 WTS 活动控制台会话用户,同机其他用户会话的 SID 因此被拒;dev 控制台形态
+/// 回落当前进程用户(且其令牌须含 Interactive 组,否则为空);SYSTEM 上无活动会话时为空集合——
+/// <b>SYSTEM 不代答审批</b>,任何客户端都被拒,询问一律失败关闭。</para>
 /// <para><b>首条消息后的模拟复核</b>:沿 <see cref="HelperConnection"/> 先例(M2-H)——读到第一条消息后立刻以管道
 /// 模拟取客户端线程身份,与连接时核验的进程令牌用户不一致即终止连接(fail-closed),复核之前不交付任何消息。
 /// 因此本类不复制该段安全关键逻辑,直接交付 <see cref="HelperConnection"/>(托盘客户端须以默认方式连接:
 /// 不指定模拟级别、不用匿名 SQOS,与 <c>HelperChannel</c> 同一口径)。</para>
-/// <para><b>多客户端串行</b>:沿 <see cref="ServiceIpcServer"/> 的取走 / 重建模式——每次
-/// <see cref="WaitForClientAsync"/> 取走当前监听实例(无则重建),询问在途期间新客户端在管道层排队
-/// (无监听实例可服务,客户端的 Connect 挂起或重试),一次只有一个询问占用一条连接。</para>
+/// <para><b>取用复核</b>:询问方取用就绪连接时按<b>本次询问</b>解析的集合复核其用户 SID——挂机在询问间隙的
+/// 连接即使核验于上一个用户的会话时代,也不得应答新用户的询问。</para>
+/// <para><b>重入</b>:单会话闸保证同一时刻至多一个询问在途,<see cref="WaitForClientAsync"/> 由
+/// <see cref="Qingniao.Service.Session.TrustBroker"/> 串行调用,本类不再加额外互斥;常驻接受循环是唯一的
+/// 连接生产者。</para>
 /// <para><b>消息协议</b>:JSON 行(与 <see cref="HelperPipeCodec"/> 的控制行同构信封,type 首位为既有线上约定):
 /// 询问 <c>{"type":"trust-request","v":1,"requestId":"&lt;guid&gt;","fingerprint":"…","proposedName":"…","timeoutSeconds":60}</c>,
 /// 应答 <c>{"type":"trust-answer","v":1,"requestId":"…","approved":true|false}</c>。</para>
@@ -60,6 +71,9 @@ public sealed class TrustIpcServer : IAsyncDisposable
     /// <summary>信任询问管道协议版本。</summary>
     public const int ProtocolVersion = 1;
 
+    /// <summary>监听实例故障后的重建退避(防热循环;真实故障罕见)。</summary>
+    private static readonly TimeSpan RebuildBackoff = TimeSpan.FromMilliseconds(500);
+
     /// <summary>管道 DACL 主体(恒定):SYSTEM、Administrators 与 Interactive(任意交互登录会话)。应答主体由连接时核验收紧。</summary>
     private static readonly IReadOnlyList<SecurityIdentifier> PipeDaclSids =
     [
@@ -74,64 +88,85 @@ public sealed class TrustIpcServer : IAsyncDisposable
 
     private readonly string _pipeName;
 
-    private readonly IReadOnlyList<SecurityIdentifier> _allowedAnswererSids;
+    /// <summary>生产:原生 API 缝,应答主体每询问 / 每连接即时解析。测试注入固定集合时为 null。</summary>
+    private readonly IHelperProcessApi? _processApi;
 
-    /// <summary>服务端生命周期令牌:释放时取消在途等待(只 Cancel 不 Dispose——在途任务可能仍持有其令牌)。</summary>
+    /// <summary>测试注入的固定应答主体集合(跳过解析与变更日志);生产为 null。</summary>
+    private readonly IReadOnlyList<SecurityIdentifier>? _fixedAllowedAnswererSids;
+
+    /// <summary>服务端生命周期令牌:释放时取消常驻接受循环与在途等待(只 Cancel 不 Dispose——在途任务可能仍持有其令牌)。</summary>
     private readonly CancellationTokenSource _lifetime = new();
 
+    /// <summary>已通过核验、等待询问方取用的托盘连接(容量 1,最新者胜;常驻接受循环是唯一生产者)。</summary>
+    private readonly Channel<HelperConnection> _ready = Channel.CreateBounded<HelperConnection>(1);
+
+    /// <summary>常驻接受循环:名称常驻,提示间隙不留空窗;构造即启动,DisposeAsync 收尾。</summary>
+    private readonly Task _acceptLoop;
+
+    /// <summary>下一次待用的监听实例(无则循环内重建);null = 实例在循环手里或已交出。</summary>
     private NamedPipeServerStream? _listening;
 
-    /// <summary>最近一次交付的连接(询问在途时即其连接):释放时兜底关闭,不依赖调用方先收尾。</summary>
-    private HelperConnection? _delivered;
+    /// <summary>上次解析的应答主体键(去重日志:仅变更或为空时记 Warn)。</summary>
+    private string? _lastAnswererKey;
 
     private int _rejectedClientCount;
 
     private bool _disposed;
 
-    /// <summary>构造:管道 DACL 恒为 SYSTEM + Administrators + Interactive;允许应答主体按审批修订解析
-    /// (WTS 活动会话用户,dev 形态回落当前进程用户;SYSTEM 上为空集合)。</summary>
+    /// <summary>构造:常驻监听即刻可用;允许应答主体不在此冻结——每询问 / 每连接即时解析。</summary>
     public TrustIpcServer(ILog log)
-        : this(PipeName, ResolveAllowedAnswererSids(new WindowsHelperProcessApi(), CurrentProcessUserSid(), log), log)
+        : this(PipeName, new WindowsHelperProcessApi(), null, log)
     {
     }
 
-    /// <summary>构造并以显式的允许应答主体集合创建管道(测试注入;核验集合可与 DACL 解耦)。</summary>
+    /// <summary>构造(显式原生 API 缝):按 HelperLaunch 先例每询问 / 每连接即时解析允许应答主体。</summary>
+    internal TrustIpcServer(string pipeName, IHelperProcessApi processApi, ILog log)
+        : this(pipeName, processApi, null, log)
+    {
+    }
+
+    /// <summary>构造并以显式的固定应答主体集合运行(测试注入;跳过解析与变更日志)。</summary>
     internal TrustIpcServer(string pipeName, IReadOnlyCollection<SecurityIdentifier> allowedAnswererSids, ILog log)
+        : this(pipeName, null, allowedAnswererSids, log)
+    {
+    }
+
+    private TrustIpcServer(string pipeName, IHelperProcessApi? processApi, IReadOnlyCollection<SecurityIdentifier>? fixedAllowedAnswererSids, ILog log)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(pipeName);
-        ArgumentNullException.ThrowIfNull(allowedAnswererSids);
         ArgumentNullException.ThrowIfNull(log);
         _pipeName = pipeName;
+        _processApi = processApi;
         // 空的应答主体集合是合法状态(服务形态且无人登录:无人可应答,询问一律失败关闭),不抛、不阻断服务启动
-        _allowedAnswererSids = [.. allowedAnswererSids.DistinctBy(sid => sid.Value)];
+        _fixedAllowedAnswererSids = fixedAllowedAnswererSids is null ? null : [.. fixedAllowedAnswererSids.DistinctBy(sid => sid.Value)];
         _log = log;
-        _listening = HelperPipeSecurity.CreateListeningPipe(pipeName, HelperPipeSecurity.BuildPipeSecurity(PipeDaclSids));
+        _listening = CreateListeningPipe();
+        _acceptLoop = Task.Run(RunAcceptLoopAsync);
     }
 
-    /// <summary>允许应答信任询问的主体(去重保序;合法授权主体 = 本机交互登录用户,可为空 = 无人可应答)。</summary>
-    public IReadOnlyList<SecurityIdentifier> AllowedAnswererSids => _allowedAnswererSids;
-
-    /// <summary>被拒绝的客户端连接数(应答主体核验不通过;单调递增,观察信号)。</summary>
+    /// <summary>被拒绝的客户端连接数(应答主体核验不通过,含取用复核;单调递增,观察信号)。</summary>
     public int RejectedClientCount => Volatile.Read(ref _rejectedClientCount);
 
-    /// <summary>测试观察缝:当前监听实例的句柄(仅供 DACL 断言;实例被在途等待取走时为 null)。</summary>
-    internal SafePipeHandle? ListeningHandleForTests
-    {
-        get
-        {
-            lock (_gate)
-            {
-                return _listening?.SafePipeHandle;
-            }
-        }
-    }
+    /// <summary>信任管道的 DACL(恒定内容;构造与常驻循环重建实例共用同一份,测试据此断言)。</summary>
+    internal static PipeSecurity CreatePipeDacl() => HelperPipeSecurity.BuildPipeSecurity(PipeDaclSids);
+
+    /// <summary>实例上限 = 2:询问在途的连接(调用方持有)+ 一个待用监听实例并存,管道名始终有活动实例注册
+    /// (提示间隙不留空窗);两个名额都在服务手里时第三方无法插建实例。空闲期只有监听实例占 1 个名额,
+    /// 名额 2 是「名称常驻 + 取走/重建」机制的下限;空闲期的空余名额属残余风险,由托盘侧(T10)的服务端
+    /// PID 核验兜底。</summary>
+    private NamedPipeServerStream CreateListeningPipe() =>
+        HelperPipeSecurity.CreateListeningPipe(_pipeName, CreatePipeDacl(), maxServerInstances: MaxServerInstances);
+
+    /// <summary>信任管道的实例上限(见 <see cref="CreateListeningPipe"/>)。</summary>
+    private const int MaxServerInstances = 2;
 
     /// <summary>
-    /// 等待一个托盘客户端连上管道并通过应答主体核验,返回其连接。身份不吻合的连接被关闭、计数并记 Warn(SID 落日志),
-    /// 随后继续等待:冒名者消耗的是时限的一部分,无法借机延长(超时以调用起的总时限计)。
+    /// 取用一条已通过核验的托盘客户端连接:常驻监听在询问间隙收下的就绪连接直接交付(按<b>本次询问</b>解析的
+    /// 应答主体复核),否则等下一个连上并通过核验的客户端,直到超时。身份不吻合的连接由常驻循环关闭、计数并记
+    /// Warn(SID 落日志),随后继续监听;冒名者消耗的是时限的一部分,无法借机延长(超时以调用起的总时限计)。
     /// </summary>
     /// <param name="timeout">attach 窗口:总等待时限(自调用起计)。</param>
-    /// <exception cref="TimeoutException">时限内没有通过核验的客户端连上(TrustBroker 由此进入兜底)。</exception>
+    /// <exception cref="TimeoutException">时限内没有通过核验的客户端可用(TrustBroker 由此进入兜底)。</exception>
     /// <exception cref="ObjectDisposedException">服务端已释放。</exception>
     public async Task<HelperConnection> WaitForClientAsync(TimeSpan timeout, CancellationToken cancellationToken)
     {
@@ -139,52 +174,45 @@ public sealed class TrustIpcServer : IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(timeout), timeout, "等待时限必须为正。");
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
 
+        var answerers = ResolveAnswerersForNow(out _); // 每询问解析(变更 / 为空才记 Warn);取用复核按这份集合
+
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
         deadline.CancelAfter(timeout);
         while (true)
         {
-            var pipe = TakeOrRecreateListeningPipe();
+            HelperConnection ready;
             try
             {
-                await pipe.WaitForConnectionAsync(deadline.Token);
+                ready = await _ready.Reader.ReadAsync(deadline.Token);
             }
             // 超时:只有「截止令牌到点且调用方未取消、服务端未释放」才算;调用方取消与服务端释放引起的取消原样传播
             catch (OperationCanceledException exception) when (
                 deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested && !Volatile.Read(ref _disposed))
             {
-                DisposeQuietly(pipe);
                 throw new TimeoutException($"托盘客户端未在 {timeout.TotalSeconds:0.###} 秒内连上管道 {_pipeName}。", exception);
             }
-            catch
+            catch (ChannelClosedException)
             {
-                DisposeQuietly(pipe); // 取消或管道故障:不留半开实例;下次调用重新建实例
-                throw;
+                throw new ObjectDisposedException(nameof(TrustIpcServer));
             }
 
-            if (!HelperPipeSecurity.TryVerifyTrustClient(pipe.SafePipeHandle, _allowedAnswererSids, out var identity, out var rejection))
+            // 取用复核:快速用户切换后,旧用户时代挂机的连接不得应答新用户的询问
+            if (!answerers.Contains(ready.ClientUserSid))
             {
                 Interlocked.Increment(ref _rejectedClientCount);
-                _log.Warn($"[trust-ipc] {rejection}(管道 {_pipeName})");
-                DisposeQuietly(pipe);
-                continue; // 新实例随之重建:身份吻合的真托盘仍可连上
+                _log.Warn($"[trust-ipc] 已就绪的托盘用户 {ready.ClientUserSid.Value} 不在本次询问的允许应答主体内,断开(管道 {_pipeName})。");
+                await ready.DisposeAsync();
+                continue;
             }
 
-            var connection = new HelperConnection(pipe, identity, _pipeName);
-            lock (_gate)
-            {
-                _delivered = connection;
-            }
-
-            _log.Info($"[trust-ipc] 托盘客户端已连上管道 {_pipeName}(pid={identity.ProcessId},用户 {identity.UserSid.Value})");
-            return connection;
+            return ready;
         }
     }
 
-    /// <summary>释放:关闭待连接的管道实例与已交付的连接(在途等待随之以取消结束)。幂等。</summary>
+    /// <summary>释放:停止常驻接受循环,关闭监听实例与挂机的连接(在途等待随之以取消结束)。幂等。</summary>
     public async ValueTask DisposeAsync()
     {
         NamedPipeServerStream? listening;
-        HelperConnection? connection;
         lock (_gate)
         {
             if (_disposed)
@@ -192,31 +220,169 @@ public sealed class TrustIpcServer : IAsyncDisposable
             _disposed = true;
             listening = _listening;
             _listening = null;
-            connection = _delivered;
-            _delivered = null;
         }
 
-        _lifetime.Cancel(); // 先取消在途等待(被取走的监听实例由等待方自己释放),再关仍挂在服务端上的实例
+        _lifetime.Cancel(); // 先取消常驻循环与在途等待(被取走的监听实例由循环自己释放),再关仍挂在服务端上的实例
         if (listening is not null)
             DisposeQuietly(listening);
-        if (connection is not null)
+
+        var loop = _acceptLoop;
+        if (loop is not null)
+        {
+            try
+            {
+                await loop.WaitAsync(RebuildBackoff * 10);
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                // 收尾超时或循环异常退出:目标状态(不再接受新连接)一致,如实留痕
+                _log.Warn($"[trust-ipc] 常驻接受循环未能在时限内收尾:{exception.Message}。");
+            }
+        }
+
+        // 挂机的连接就地释放(交付与释放都以 _gate 串行:此后常驻循环的交付会看到 _disposed 并自弃,不泄漏)
+        List<HelperConnection> parked;
+        lock (_gate)
+        {
+            parked = [];
+            while (_ready.Reader.TryRead(out var connection))
+                parked.Add(connection);
+            _ready.Writer.TryComplete();
+        }
+
+        foreach (var connection in parked)
             await connection.DisposeAsync();
     }
 
-    /// <summary>取走当前监听实例(无则重建);已释放则抛。</summary>
-    private NamedPipeServerStream TakeOrRecreateListeningPipe()
+    /// <summary>
+    /// 常驻接受循环(唯一生产者):建实例 → 等连接 → 解析应答主体 → 核验 → 交付 → 立即重建。管道名自启动到
+    /// 释放始终有活动实例注册(询问在途时交付中的连接占一个名额、重建中的失败退避不使名字注销),提示间隙
+    /// 不留空窗。任何一轮失败(实例名额暂时占满、监听故障等)都退避重试,<b>循环永不退出</b>,只以取消收场。
+    /// </summary>
+    private async Task RunAcceptLoopAsync()
     {
-        lock (_gate)
+        var lifetime = _lifetime.Token;
+        var streakLogged = false; // 连续失败只记首条(如询问在途期间名额占满的预期性失败),恢复后复位
+        while (!lifetime.IsCancellationRequested)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            var pipe = _listening ?? HelperPipeSecurity.CreateListeningPipe(_pipeName, HelperPipeSecurity.BuildPipeSecurity(PipeDaclSids));
-            _listening = null; // 归调用方:用毕(成功交付或失败)由调用方释放
-            return pipe;
+            NamedPipeServerStream? pipe = null;
+            try
+            {
+                lock (_gate)
+                {
+                    if (_disposed)
+                        return;
+                    pipe = _listening ?? CreateListeningPipe();
+                    _listening = null; // 归本轮:成功交付或失败都由本轮释放
+                }
+
+                streakLogged = false;
+                await pipe.WaitForConnectionAsync(lifetime);
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested || Volatile.Read(ref _disposed))
+            {
+                DisposeQuietly(pipe); // 释放竞态:实例就地关闭,循环退出
+                return;
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                // 创建失败(询问在途期间名额占满——预期性)或监听/等待故障:实例就地关闭,退避重建,不留半开实例
+                DisposeQuietly(pipe);
+                if (!streakLogged)
+                {
+                    _log.Warn($"[trust-ipc] 监听一轮失败({exception.GetType().Name}:{exception.Message}),退避重建(管道 {_pipeName})。");
+                    streakLogged = true;
+                }
+
+                try
+                {
+                    await Task.Delay(RebuildBackoff, lifetime);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                continue;
+            }
+
+            var answerers = ResolveAnswerersForNow(out _); // 每连接解析(变更 / 为空才记 Warn)
+            if (!HelperPipeSecurity.TryVerifyTrustClient(pipe.SafePipeHandle, answerers, out var identity, out var rejection))
+            {
+                Interlocked.Increment(ref _rejectedClientCount);
+                _log.Warn($"[trust-ipc] {rejection}(管道 {_pipeName})");
+                DisposeQuietly(pipe);
+                continue; // 立即重建:管道名不留空窗,真托盘仍可连上
+            }
+
+            var connection = new HelperConnection(pipe, identity, _pipeName);
+            pipe = null; // 所有权随连接移交(交付 / 竞态自弃 / 调用方用毕释放,各自负责关闭)
+            _log.Info($"[trust-ipc] 托盘客户端已连上管道 {_pipeName}(pid={identity.ProcessId},用户 {identity.UserSid.Value})");
+            await ParkAsync(connection); // 交付(容量 1,最新者胜)后随即回到循环顶端重建监听:间隙仍无空窗
         }
     }
 
-    private static void DisposeQuietly(NamedPipeServerStream pipe)
+    /// <summary>把已核验的连接放入就绪槽位。与 <see cref="DisposeAsync"/> 的排水同以 <c>_gate</c> 串行:
+    /// 释放竞态下自弃,不让句柄泄漏;槽位满则旧的就地释放(陈旧连接不堆积)。</summary>
+    private async Task ParkAsync(HelperConnection connection)
     {
+        List<HelperConnection> doomed = [];
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                doomed.Add(connection); // 释放竞态:连接立即关闭,不进槽位
+            }
+            else
+            {
+                while (_ready.Reader.TryRead(out var stale))
+                    doomed.Add(stale); // 只保留最新就绪的托盘;重连的客户端在询问间隙以此「排队」
+                if (!_ready.Writer.TryWrite(connection))
+                    doomed.Add(connection); // 消费方恰在间隙取走:连接有主,不再滞留
+            }
+        }
+
+        foreach (var stale in doomed)
+            await stale.DisposeAsync();
+    }
+
+    /// <summary>本次询问 / 本次连接的允许应答主体:测试注入固定集合;生产即时解析(服务形态自启动即挂机、
+    /// 用户登录后无需重启即恢复应答能力)。解析结果仅在变更或为空时记 Warn,不逐条刷屏。</summary>
+    private IReadOnlyList<SecurityIdentifier> ResolveAnswerersForNow(out string source)
+    {
+        if (_fixedAllowedAnswererSids is not null)
+        {
+            source = "测试注入的固定集合";
+            return _fixedAllowedAnswererSids;
+        }
+
+        bool processTokenIsInteractive;
+        SecurityIdentifier processUserSid;
+        using (var processIdentity = WindowsIdentity.GetCurrent())
+        {
+            processUserSid = processIdentity.User!;
+            processTokenIsInteractive = new WindowsPrincipal(processIdentity)
+                .IsInRole(new SecurityIdentifier(WellKnownSidType.InteractiveSid, null));
+        }
+
+        var answerers = ResolveAllowedAnswererSids(_processApi!, processUserSid, processTokenIsInteractive, out source);
+        var key = string.Join(",", answerers.Select(sid => sid.Value));
+        lock (_gate)
+        {
+            var changed = _lastAnswererKey != key;
+            _lastAnswererKey = key;
+            if (changed || answerers.Count == 0)
+                _log.Warn(
+                    $"[trust-ipc] 允许应答主体({answerers.Count}):{(answerers.Count == 0 ? "<空——无人可应答>" : key)};{source}。");
+        }
+
+        return answerers;
+    }
+
+    private static void DisposeQuietly(NamedPipeServerStream? pipe)
+    {
+        if (pipe is null)
+            return; // 实例尚未创建(如名额占满的创建失败):目标状态一致
         try
         {
             pipe.Dispose();
@@ -297,20 +463,22 @@ public sealed class TrustIpcServer : IAsyncDisposable
     // ---------------------------------------------------------------- 应答主体解析(审批修订)
 
     /// <summary>
-    /// 解析允许应答信任询问的主体(审批修订:合法授权主体 = <b>本机交互登录用户</b>):
+    /// 解析允许应答信任询问的主体(审批修订:合法授权主体 = <b>本机交互登录用户</b>;不落日志——去重日志由
+    /// <see cref="ResolveAnswerersForNow"/> 按「变更或为空」把关):
     /// <list type="number">
     /// <item>服务形态:WTS 活动控制台会话的用户令牌 → 其用户 SID(当前登录本机交互桌面的用户;同机其他用户会话不在内)。</item>
     /// <item>WTS 不可用且本进程即 SYSTEM(服务形态但无交互登录用户,如登录界面):空集合——SYSTEM 不代答,询问一律失败关闭。</item>
-    /// <item>WTS 不可用且本进程为普通用户(dev 控制台形态,无 SE_TCB 特权):当前进程用户即本机交互登录用户。</item>
+    /// <item>WTS 不可用且本进程令牌非交互登录(如服务会话里的普通用户):空集合——非「本机交互登录用户」,无人可应答。</item>
+    /// <item>WTS 不可用且本进程令牌为交互登录(dev 控制台形态,无 SE_TCB 特权):当前进程用户即本机交互登录用户。</item>
     /// </list>
     /// </summary>
     internal static IReadOnlyList<SecurityIdentifier> ResolveAllowedAnswererSids(
-        IHelperProcessApi api, SecurityIdentifier processUserSid, ILog log)
+        IHelperProcessApi api, SecurityIdentifier processUserSid, bool processTokenIsInteractive, out string source)
     {
         ArgumentNullException.ThrowIfNull(api);
         ArgumentNullException.ThrowIfNull(processUserSid);
-        ArgumentNullException.ThrowIfNull(log);
 
+        var tokenReadFailure = string.Empty;
         if (api.TryGetActiveSessionToken(out var token, out var error))
         {
             try
@@ -319,29 +487,30 @@ public sealed class TrustIpcServer : IAsyncDisposable
                 using (var user = new WindowsIdentity(token.DangerousGetHandle()))
                 {
                     var sessionUser = user.User!;
-                    log.Info($"[trust-ipc] 允许应答主体 = 活动控制台会话用户 {sessionUser.Value}(服务形态,WTS)。");
+                    source = "活动控制台会话用户(WTS,服务形态)";
                     return [sessionUser];
                 }
             }
             catch (Exception exception) when (exception is not OutOfMemoryException)
             {
-                log.Warn($"[trust-ipc] 活动会话令牌的身份读取失败({exception.GetType().Name}:{exception.Message}),按 WTS 不可用回落。");
+                tokenReadFailure = $"{exception.GetType().Name}:{exception.Message}"; // 按不可用回落,原因随回落口径可见
             }
         }
 
+        var wtsUnavailable = $"WTS 不可用(Win32={error}){tokenReadFailure}";
         if (processUserSid.Equals(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null)))
         {
-            log.Warn($"[trust-ipc] 无活动会话令牌(Win32={error})且本进程为 SYSTEM:无交互登录用户,无人可应答信任询问(SYSTEM 不代答)。");
+            source = $"{wtsUnavailable},本进程为 SYSTEM:无交互登录用户,SYSTEM 不代答";
             return [];
         }
 
-        log.Warn($"[trust-ipc] WTS 活动会话令牌不可用(Win32={error};需 SE_TCB 特权,dev 控制台形态预期如此),以当前进程用户 {processUserSid.Value} 为允许应答主体。");
-        return [processUserSid];
-    }
+        if (!processTokenIsInteractive)
+        {
+            source = $"{wtsUnavailable},且当前进程令牌非交互登录(如服务会话):无人可应答";
+            return [];
+        }
 
-    private static SecurityIdentifier CurrentProcessUserSid()
-    {
-        using var self = WindowsIdentity.GetCurrent();
-        return self.User!;
+        source = $"{wtsUnavailable};需 SE_TCB 特权,dev 控制台形态预期如此——以当前进程用户为应答主体";
+        return [processUserSid];
     }
 }
