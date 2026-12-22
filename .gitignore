@@ -11,3 +11,4 @@ scripts/m15-kit/qbridge/*-peer.txt
 scripts/m15-kit/qbridge/publish/
 scripts/m15-kit/qbridge/la.conf
 scripts/m15-kit/qbridge/lb.conf
+artifacts/
