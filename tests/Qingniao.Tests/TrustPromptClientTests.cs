@@ -446,6 +446,31 @@ public class TrustPromptClientTests
     }
 
     [Fact]
+    public async Task Command_PostConnectFailure_SaysOutcomeUnknown_NotUnreachable()
+    {
+        // 审查修复轮 1 #3:连接建立且命令已在途后的失败(此处:服务端收走命令后回写垃圾字节 → 客户端协议违例)
+        // 须报「结局无法确认」——不得谎报「无法连接信任服务」(对 revoke 而言「连不上」暗示未执行,是危险的谎话)
+        var pipeName = NewPipeName();
+        await using var misbehaving = HelperPipeSecurity.CreateListeningPipe(
+            pipeName, HelperPipeSecurity.BuildPipeSecurity([CurrentUserSid()]), maxServerInstances: 2);
+        var serverTask = Task.Run(async () =>
+        {
+            await misbehaving.WaitForConnectionAsync(CancellationToken.None);
+            var codec = new HelperPipeCodec(misbehaving);
+            _ = await codec.ReadAsync(CancellationToken.None); // 命令帧已被收走:结局自此悬而未决
+            await misbehaving.WriteAsync(new byte[] { 0x01, 0x02 }, CancellationToken.None); // 非法首字节
+            await misbehaving.DisposeAsync();
+        });
+
+        await using var client = NewClient(pipeName, new CapturingLog());
+        var exception = await Assert.ThrowsAsync<TrustCommandFailedException>(() => client.ListAsync());
+        Assert.Contains("结局无法确认", exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("无法连接信任服务", exception.Message, StringComparison.Ordinal);
+
+        await serverTask.WaitAsync(Short);
+    }
+
+    [Fact]
     public async Task StatusCommand_ParsesMeshStateAndSessionActive_OverRealT7Server()
     {
         // 测试缝的执行件未接 mesh 运行时:state/reason 如实为 null,sessionActive=false(无协调器)
@@ -514,32 +539,36 @@ public class TrustPromptClientTests
     }
 }
 
-/// <summary>托盘图标状态映射(M3A-T10 Produces):Active(会话中)/ Ready(服务正常)/ Degraded(mesh 降级)/ Offline(服务不可达)。</summary>
+/// <summary>托盘图标状态映射(M3A-T10 Produces;M3A-T12 审查裁定 R23 修订会话中语义):Active(任意方向会话中,
+/// 双向 OR)/ Ready(服务正常)/ Degraded(mesh 降级)/ Offline(服务不可达)。</summary>
 public class TrayStateResolverTests
 {
     [Fact]
     public void UnreachableService_IsOffline_RegardlessOfOtherInputs()
     {
-        Assert.Equal(TrayServiceState.Offline, TrayStateResolver.Resolve(sessionActive: false, meshDegraded: false, serviceReachable: false));
-        Assert.Equal(TrayServiceState.Offline, TrayStateResolver.Resolve(sessionActive: true, meshDegraded: true, serviceReachable: false));
+        Assert.Equal(TrayServiceState.Offline, TrayStateResolver.Resolve(viewerSessionActive: false, controlledSessionActive: false, meshDegraded: false, serviceReachable: false));
+        Assert.Equal(TrayServiceState.Offline, TrayStateResolver.Resolve(viewerSessionActive: true, controlledSessionActive: true, meshDegraded: true, serviceReachable: false));
     }
 
     [Fact]
-    public void ActiveSession_WinsOverDegradedMesh()
+    public void SessionInEitherDirection_WinsOverDegradedMesh()
     {
+        // R23:「会话中」= 双向 OR——本机查看远端(查看端)或远端查看/控制本机(被控端)任一为真即 Active;
         // 会话进行中是安全攸关事实,优先于 mesh 降级提示(裁定留档:会话中 > mesh 降级)
-        Assert.Equal(TrayServiceState.Active, TrayStateResolver.Resolve(sessionActive: true, meshDegraded: true, serviceReachable: true));
+        Assert.Equal(TrayServiceState.Active, TrayStateResolver.Resolve(viewerSessionActive: true, controlledSessionActive: false, meshDegraded: true, serviceReachable: true));
+        Assert.Equal(TrayServiceState.Active, TrayStateResolver.Resolve(viewerSessionActive: false, controlledSessionActive: true, meshDegraded: true, serviceReachable: true));
+        Assert.Equal(TrayServiceState.Active, TrayStateResolver.Resolve(viewerSessionActive: true, controlledSessionActive: true, meshDegraded: true, serviceReachable: true));
     }
 
     [Fact]
-    public void DegradedMesh_WithNoSession_ShowsDegraded()
+    public void NoSessionInEitherDirection_DegradedMesh_ShowsDegraded()
     {
-        Assert.Equal(TrayServiceState.Degraded, TrayStateResolver.Resolve(sessionActive: false, meshDegraded: true, serviceReachable: true));
+        Assert.Equal(TrayServiceState.Degraded, TrayStateResolver.Resolve(viewerSessionActive: false, controlledSessionActive: false, meshDegraded: true, serviceReachable: true));
     }
 
     [Fact]
     public void ReachableService_Healthy_IsReady()
     {
-        Assert.Equal(TrayServiceState.Ready, TrayStateResolver.Resolve(sessionActive: false, meshDegraded: false, serviceReachable: true));
+        Assert.Equal(TrayServiceState.Ready, TrayStateResolver.Resolve(viewerSessionActive: false, controlledSessionActive: false, meshDegraded: false, serviceReachable: true));
     }
 }

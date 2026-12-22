@@ -68,8 +68,10 @@ public sealed class TrustCommandProcessor : ITrustCommandExecutor
     /// <summary>status 按其状态如实报 mesh 状态与降级原因;null = 测试缝(状态报 null =「未接线」,不谎报健康)。</summary>
     private readonly MeshRuntime? _runtime;
 
-    /// <summary>构造(生产):命令作用于该信任列表,撤销经该协调器终止会话,status 读该 mesh 运行时。</summary>
-    public TrustCommandProcessor(TrustList trustList, SessionCoordinator? coordinator = null, MeshRuntime? runtime = null)
+    /// <summary>构造(生产):命令作用于该信任列表,撤销经该协调器终止会话(R4 依赖,<paramref name="coordinator"/>
+    /// 为必填位——审查修复轮 1:不许在不知情下省略;确无协调器时显式传 null,审计如实记「无活动会话」),
+    /// status 读该 mesh 运行时(可省,null = 状态报「未接线」)。</summary>
+    public TrustCommandProcessor(TrustList trustList, SessionCoordinator? coordinator, MeshRuntime? runtime = null)
     {
         ArgumentNullException.ThrowIfNull(trustList);
         _trustList = trustList;

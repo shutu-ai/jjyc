@@ -18,10 +18,12 @@ namespace Qingniao.Viewer.Tray;
 /// <para><b>R7(目录生命周期裁定)</b>:网卡变更 → 旧 <see cref="DeviceDirectory"/> 与其 mDNS 发现实例一并
 /// Dispose,<b>携新发现实例重建新目录</b>(库限制:发现实例 Stop→Start 静默失效,一律新建;devices.json 随新目录
 /// 重播种)。重建以信号量串行,失败只记 Error 不弃托盘。</para>
-/// <para><b>托盘状态输入</b>:服务可达性取自询问通道状态(T6 挂机连接);<b>会话中</b>与 <b>mesh 降级</b>自
-/// M3A-T12(R17)起取自服务端 <c>status</c> 命令(经 <see cref="TrustPromptClient.QueryStatusAsync"/> 的短命
-/// 命令连接):按数秒级节奏轮询(通道连上后立即补一次),失败保留上次值如实留痕——映射本身已测试钉住
-/// (TrayStateResolverTests)。离线可由通道不可达直接推导,轮询只在通道可达时进行。</para>
+/// <para><b>托盘状态输入</b>:服务可达性取自询问通道状态(T6 挂机连接);<b>会话中</b>按 R23 双向记账——
+/// 本机查看远端(T11 会话视图,<see cref="SetViewerSessionActive"/>)与远端查看 / 控制本机(T12 R17 status
+/// 轮询,<see cref="SetControlledSessionActive"/>)是两个独立事实,托盘图标按双向 OR 呈现(任一为真即 Active,
+/// 映射已测试钉住 TrayStateResolverTests);<b>mesh 降级</b>自 M3A-T12(R17)起取自服务端 <c>status</c> 命令:
+/// 按数秒级节奏轮询(通道连上后立即补一次),失败保留上次值如实留痕。离线可由通道不可达直接推导,
+/// 轮询只在通道可达时进行。</para>
 /// <para><b>退出语义</b>:退出 = 关 GUI(托盘 / 询问通道 / 目录),<b>不停服务</b>(服务是独立进程,SCM 自管)。</para>
 /// </summary>
 internal sealed class GuiHost : IAsyncDisposable
@@ -60,7 +62,11 @@ internal sealed class GuiHost : IAsyncDisposable
 
     private volatile bool _serviceReachable;
 
-    private bool _sessionActive;
+    /// <summary>本机在查看远端(查看端视角,T11 会话视图的输入;R23:与被控方向分开记账)。</summary>
+    private bool _viewerSessionActive;
+
+    /// <summary>远端在查看 / 控制本机(被控端视角,T12 R17 status 轮询的输入;安全攸关事实,与查看方向分开记账)。</summary>
+    private bool _controlledSessionActive;
 
     private bool _meshDegraded;
 
@@ -101,10 +107,18 @@ internal sealed class GuiHost : IAsyncDisposable
         ComponentLog.Info("[gui-host] 托盘宿主已启动(--tray);退出仅关 GUI,不停服务。");
     }
 
-    /// <summary>托盘状态输入:会话中(安全攸关事实)。来源:T11 会话视图(查看端视角)+ T12 status 轮询(服务端视角)。</summary>
-    public void SetSessionActive(bool sessionActive)
+    /// <summary>托盘状态输入:本机在查看远端(T11 会话视图;查看端视角)。R23:与被控方向是两个事实,
+    /// 分开记账——「会话中」图标按双向 OR 呈现(见 <see cref="TrayStateResolver"/>)。</summary>
+    public void SetViewerSessionActive(bool viewerSessionActive)
     {
-        _sessionActive = sessionActive;
+        _viewerSessionActive = viewerSessionActive;
+        UpdateTrayState();
+    }
+
+    /// <summary>托盘状态输入:远端在查看 / 控制本机(T12 R17 status 轮询;被控端视角,安全攸关事实)。</summary>
+    public void SetControlledSessionActive(bool controlledSessionActive)
+    {
+        _controlledSessionActive = controlledSessionActive;
         UpdateTrayState();
     }
 
@@ -160,7 +174,7 @@ internal sealed class GuiHost : IAsyncDisposable
     }
 
     private void UpdateTrayState() => _tray.SetState(
-        TrayStateResolver.Resolve(_sessionActive, _meshDegraded, _serviceReachable));
+        TrayStateResolver.Resolve(_viewerSessionActive, _controlledSessionActive, _meshDegraded, _serviceReachable));
 
     /// <summary>
     /// 服务状态轮询(R17,托盘 Active(会话中)/ Degraded 的数据源):经 <see cref="TrustPromptClient"/>
@@ -179,7 +193,7 @@ internal sealed class GuiHost : IAsyncDisposable
             try
             {
                 var status = await _client.QueryStatusAsync().ConfigureAwait(true); // UI 线程发起,续体回 UI 线程
-                SetSessionActive(status.SessionActive);
+                SetControlledSessionActive(status.SessionActive);
                 SetMeshDegraded(status.MeshDegraded);
             }
             catch (Exception exception) when (exception is not OutOfMemoryException)
@@ -220,7 +234,7 @@ internal sealed class GuiHost : IAsyncDisposable
         // 目录提供者交缝而不交实例:网卡变更会整体重建目录(R7),窗口在刷新时换订阅
         _deviceWindow = new MainWindow(new MainWindowContext(
             DirectoryProvider: () => _directory,
-            SessionActiveChanged: SetSessionActive,
+            SessionActiveChanged: SetViewerSessionActive,
             Log: ComponentLog));
         _deviceWindow.Show();
     }

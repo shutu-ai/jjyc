@@ -422,6 +422,7 @@ public sealed class TrustPromptClient : IAsyncDisposable, ITrustCommandClient
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
         await _commandGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         NamedPipeClientStream? pipe = null;
+        var connected = false; // 连接建立且核验通过后置位:此后任何失败 = 命令可能已在途,结局未知(不得谎报「连不上」)
         try
         {
             pipe = new NamedPipeClientStream(".", _pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
@@ -433,6 +434,7 @@ public sealed class TrustPromptClient : IAsyncDisposable, ITrustCommandClient
                     $"命令连接的服务端核验未通过(pid={serverPid} 不是本机服务进程),命令未发出(fail-closed)。");
             }
 
+            connected = true;
             var codec = new HelperPipeCodec(pipe);
             await codec.WriteControlAsync(command, cancellationToken).ConfigureAwait(false); // 核验通过后立即发
 
@@ -459,13 +461,32 @@ public sealed class TrustPromptClient : IAsyncDisposable, ITrustCommandClient
         }
         catch (Exception exception) when (exception is not OperationCanceledException and not TrustCommandFailedException)
         {
-            // 连不上(服务未装 / 名额占满到点)与通道故障:统一包成命令失败,调用方如实呈现
-            throw new TrustCommandFailedException($"无法连接信任服务(管道 {_pipeName}):{exception.Message}", exception);
+            // 连不上(服务未装 / 名额占满到点)与通道故障:统一包成命令失败,调用方如实呈现;
+            // 连接已建立后的失败(写出中断 / 应答读取故障 / 应答形状非法)命令可能已在途——结局未知,
+            // 不得谎报「连不上」(对 revoke 而言「连不上」暗示未执行,是危险的谎话)
+            throw connected
+                ? new TrustCommandFailedException(
+                    $"命令连接已建立,但命令交付 / 应答失败({exception.GetType().Name}:{exception.Message})," +
+                    "命令结局无法确认,不当作成功。",
+                    exception)
+                : new TrustCommandFailedException($"无法连接信任服务(管道 {_pipeName}):{exception.Message}", exception);
         }
         finally
         {
             if (pipe is not null)
-                await pipe.DisposeAsync().ConfigureAwait(false); // 应答到手(或失败):命令连接就地断开,不驻留
+            {
+                // 应答到手(或失败):命令连接就地断开,不驻留。释放异常不得吞掉闸的放开——
+                // 否则后续所有命令(含计时的 status 轮询等待)永久卡死
+                try
+                {
+                    await pipe.DisposeAsync().ConfigureAwait(false);
+                }
+                catch (Exception exception) when (exception is not OutOfMemoryException)
+                {
+                    _log.Warn($"[trust-tray] 命令连接释放异常(已忽略,闸照常放开):{exception.Message}。");
+                }
+            }
+
             _commandGate.Release();
         }
     }

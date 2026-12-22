@@ -24,12 +24,16 @@ public enum TrayServiceState
 
 /// <summary>托盘图标状态映射(纯函数,M3A-T10 Produces)。优先级:<b>Offline &gt; Active &gt; Degraded &gt; Ready</b>——
 /// 服务不可达时其余信息无从谈起;会话进行中是安全攸关事实,压过 mesh 降级提示(裁定留档);
-/// Degraded 属「可用的降级态」(LAN 直连照常),不盖过会话警示。</summary>
+/// Degraded 属「可用的降级态」(LAN 直连照常),不盖过会话警示。
+/// <para><b>会话中 = 双向 OR</b>(M3A-T12 审查裁定 R23):「会话中」意为任意方向的在途会话——本机在查看远端
+/// (<paramref name="viewerSessionActive"/>,T11 会话视图)或远端在查看 / 控制本机(<paramref name="controlledSessionActive"/>,
+/// T12 R17 status 轮询)任一为真即 Active。两个输入是独立事实,宿主分开记账、此处合并,不互相覆盖。</para></summary>
 internal static class TrayStateResolver
 {
-    public static TrayServiceState Resolve(bool sessionActive, bool meshDegraded, bool serviceReachable) =>
+    public static TrayServiceState Resolve(
+        bool viewerSessionActive, bool controlledSessionActive, bool meshDegraded, bool serviceReachable) =>
         !serviceReachable ? TrayServiceState.Offline
-        : sessionActive ? TrayServiceState.Active
+        : viewerSessionActive || controlledSessionActive ? TrayServiceState.Active
         : meshDegraded ? TrayServiceState.Degraded
         : TrayServiceState.Ready;
 }
