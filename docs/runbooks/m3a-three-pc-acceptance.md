@@ -1,10 +1,33 @@
 # M3A 三机验收 Runbook(验收矩阵 M1–M16 操作化)
 
 > 本文档把 M3A 计划的「验收矩阵」逐场景操作化:三台真机、逐场景步骤、记录表格与通过标准,
-> 外加 24h 挂机表、回滚与排障。所有端口 / 路径 / 命令与代码实装值核对(核对表见实现会话报告
-> `task-16-report.md`);**交互步骤一律标注「验收时执行」**,离线可验的项已注明离线证据出处。
+> 外加 24h 挂机表、回滚与排障。所有端口 / 路径 / 命令已与代码实装值逐一核对(值 → 证据的
+> 速查表见下);**交互步骤一律标注「验收时执行」**,离线可验的项已注明离线证据出处。
 > 配套文档:安装 / 升级 / 卸载细节见 `docs/runbooks/m3a-install.md`;M2 双机 runbook(回归用)
 > 见 `README.md`「双机 runbook(LAN,验收时执行)」节。
+
+值溯源速查(本 runbook 引用的实装值 → 代码证据;路径均相对仓库根):
+
+| 值 | 证据 |
+|----|------|
+| 会话 UDP 13381 / mesh TCP 13371 / admin 13372 默认 | `src/Qingniao.Core/MeshConfig.cs:15,10,12` |
+| 13371 监听者 = yggdrasil 子进程(`Listen: [tcp://0.0.0.0:13371]`) | `src/Qingniao.Mesh/YggdrasilConfigWriter.cs:20-21` |
+| mDNS 绑 5353;SRV = meshPort;TXT 键 node/fp/sp/ov/pv=1 | `src/Qingniao.LinkManager/MdnsAdvertiser.cs:104,230,51-66` |
+| 服务名 `jjyc`;binPath `"<exe>" --service`;start= auto(默认)/`-DelayedAutoStart` | `src/Qingniao.Service/JjycServiceHost.cs:23`;`scripts/service-install.ps1:89-96` |
+| failure `reset= 86400 actions= restart/10000`(≈10s 拉回) | `scripts/service-install.ps1:103` |
+| 安装目录 `{autopf}\jjyc`;查看端 `{app}\viewer`;Run 键 `jjyc`=`"exe" --tray` | `installer/jjyc-setup.iss:61,91,103` |
+| 三条规则名 / 参数 / profile=private;mesh 规则 FileExists 门(缺 ygg 不装、删除无条件) | `installer/jjyc-setup.iss:122-124,303-334` |
+| 产物 `jjyc-setup-<Version>.exe`;-Version semver-ish 闸 | `scripts/build-installer.ps1:40-41,123` |
+| 托盘四态 Active/Ready/Degraded/Offline;优先级 Offline>Active>Degraded>Ready;会话中=双向 OR | `src/Qingniao.Viewer/Tray/TrayHost.cs:10-38` |
+| 状态轮询 5s | `src/Qingniao.Viewer/Tray/GuiHost.cs:48` |
+| Degraded 横幅 `[qng] mesh: Degraded(<原因>),LAN 直连与发现不受影响`;稳定 5 分钟归零 | `src/Qingniao.Service/ServiceComposition.cs:158-172`;`src/Qingniao.Service/MeshRuntime.cs:55` |
+| 信任询问 60s 超时 fail-closed;托盘 attach 窗 2s;管道 `qingniao-tray-control` | `src/Qingniao.Service/Session/SessionCoordinator.cs:51`;`TrustBroker.cs:32`;`TrustIpcServer.cs:73` |
+| trust-list.json(服务身份目录)/ known-hosts.json / devices.json(`%LocalAppData%\Qingniao`) | `src/Qingniao.Service/ServiceCommandLine.cs:18-19`;`src/Qingniao.ViewerCore/KnownHostsStore.cs:35`;`Directory/DeviceStore.cs:33` |
+| 在线 90s 过期 + 30s 清扫步长 | `src/Qingniao.ViewerCore/Directory/DeviceEntry.cs:8-13` |
+| 自动重连退避 2/5/10s ×3,后手动「重连」;Busy/安全类不重试 | `src/Qingniao.ViewerCore/ReconnectSupervisor.cs:54-60` |
+| 查看端身份 `%LocalAppData%\Qingniao\identity`(关于窗);信任管理窗本机指纹 = 服务身份 | `src/Qingniao.ViewerCore/ViewerTarget.cs:10-13`;`src/Qingniao.Viewer/Tray/GuiHost.cs:292,340` |
+| `--headless` 须首参、显式指纹必填;WinExe 后 `AttachParentConsole` | `src/Qingniao.ViewerCore/HeadlessCommandLine.cs:59,96-99`;`src/Qingniao.Viewer/HeadlessMode.cs:14-27` |
+| 非 Live 基线 1256(4/114/109/65/964) | 提交时全门实跑;只增不减,以当次输出为准 |
 
 ## 0. 机器与角色
 
@@ -206,7 +229,9 @@ M13 → M15 → M16 → **M14(24h,放最后收尾)**。M14 挂机期间可并行
 3. A 状态条路径徽章应为 **LAN IPv4 直连**;A 列表 B 条目不出现 mesh / overlay 候选
    (Degraded 通告省略 `ov` 键,不放假地址)。
 4. (如 B 实际 Active——公司策略变化等)如实记录偏差,改在 C 或人为制造 Degraded 重演
-   (如临时移走 `tools\yggdrasil\` 后重启服务,再还原)。
+   (临时移走该机的 mesh 底座目录后重启服务、记 Degraded 后再还原。目录位置按安装形态:
+   安装机 = `C:\Program Files\jjyc\tools\yggdrasil\`——安装期配置已改写为该绝对路径;
+   脚本通道 / 开发机 = 仓库根 `tools\yggdrasil\`,服务按 CWD 相对解析)。
 
 记录表:
 
@@ -518,7 +543,7 @@ Get-Process Qingniao.Service,Qingniao.Viewer,yggdrasil,Qingniao.SessionHelper -E
 | 设备列表互相看不到 | 两机网络配置文件是否「专用」;`netsh advfirewall firewall show rule name="jjyc-mdns"`;对端服务 RUNNING | 改专用网络或按组织流程放行;起服务;仍不通看下一条 |
 | 一机列表有、另一机没有(单向缺失) | 查看端进程收不到**未经请求的组播通告**(入站默认拒;已知边界,安装包只放行服务 exe 的 5353) | 记录现象;候选处置 = 为查看端 exe 加第 4 条规则(如 `jjyc-mdns-viewer`,viewer exe + UDP 5353)——**须当期裁决记录后再加**,不加则记为偏差 |
 | 连接超时 / 不可达 | 被控端 `jjyc-session-quic` 规则;`sc query jjyc`;被控端 Degraded 与否(都可连,直连) | 补规则;起服务;核对端口被改配置的情况 |
-| 服务 Degraded,想恢复 Active | `service.log` 的 Degraded 横幅与 ygg 尾迹;`C:\Program Files\jjyc\tools\yggdrasil\` 三件是否齐 | 补 `tools\yggdrasil\`(v0.5.15 三件)后 `sc stop jjyc; sc start jjyc`;B 类策略机属环境受限,Degraded + 直连是**合法形态** |
+| 服务 Degraded,想恢复 Active | `service.log` 的 Degraded 横幅与 ygg 尾迹;mesh 底座三件(yggdrasil.exe / yggdrasilctl.exe / wintun.dll)是否齐——安装机在 `C:\Program Files\jjyc\tools\yggdrasil\`,脚本通道 / 开发机在仓库 `tools\yggdrasil\` | 补齐三件(v0.5.15)后 `sc stop jjyc; sc start jjyc`;B 类策略机属环境受限,Degraded + 直连是**合法形态** |
 | 服务起不来 | `service.log` / 事件日志(Application,来源 jjyc);典型 = 信任列表或身份文件损坏(fail-closed,错误含路径) | 从备份还原该文件;信任列表可删(全部对端回未知);身份密钥不可自动重生成——确要换新身份须人工删且对端重新信任 |
 | 手改 trust-list.json 不生效 | 服务是否未重启 | 无热重载:`sc stop jjyc; sc start jjyc` |
 | 撤销 / 拉黑后还能连 | 对端是否还在用旧 GUI 会话;文件是否真落盘 | 撤销即时生效语义以「新连接拒 + 活动会话终止」为准,复测并留日志 |
@@ -610,9 +635,10 @@ netsh advfirewall firewall show rule name="jjyc-mdns"         # 断言:存在
 Get-Content "$env:ProgramData\Qingniao\logs\service.log" -Tail 30   # 服务 RUNNING 且 Degraded(原因如实)
 "C:\Program Files\jjyc\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES   # 卸载
 netsh advfirewall firewall show rule name=all | Select-String 'jjyc' # 断言:空(零残留)
-#   口径注记(修复轮裁定):覆盖装期望 3 条(旧二进制仍在,规则复加);「只剩 2 条」的
-#   断言变体要求先卸载再装 ygg-less 包。降级路径(可选):正常包 → ygg-less 覆盖装 →
-#   jjyc-mesh-peer 被无条件删除(余 2 条)。
+#   口径注记(修复轮裁定):正常包 → ygg-less **覆盖装**仍期望 **3 条**(旧 ygg 二进制
+#   仍在,FileExists 通过 → mesh-peer 规则复加;mesh-peer 的删除是无条件的,但添加按
+#   FileExists 门控,见 installer/jjyc-setup.iss 安装段);只有**先卸载再装** ygg-less 包
+#   (目录清空、无 ygg 二进制)才余 **2 条**。
 Rename-Item tools\yggdrasil.bak tools\yggdrasil               # 还原
 # J. 卸载后 ygg 残留观测:活动会话中卸载 → netstat -ab | findstr ":13371"
 #    若 yggdrasil.exe 仍持 13371/TUN → 记台账(ygg 不在服务 Job 内;确需再按路径过滤补杀)
