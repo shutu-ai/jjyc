@@ -10,6 +10,7 @@ using Microsoft.Win32.SafeHandles;
 using Qingniao.Core.Ipc;
 using Qingniao.Core.Transport;
 using Qingniao.Service.Ipc;
+using Qingniao.Service.Session;
 
 namespace Qingniao.Tests;
 
@@ -28,15 +29,39 @@ namespace Qingniao.Tests;
 /// 所有等待带上限;管道流一律显式释放。
 /// </summary>
 [SupportedOSPlatform("windows")]
-public class TrustIpcTests
+public class TrustIpcTests : IDisposable
 {
     private static readonly TimeSpan Short = TimeSpan.FromSeconds(15);
+
+    private const string FingerprintA = "0123456789abcdef";
+
+    private const string FingerprintB = "fedcba9876543210";
+
+    private const string FingerprintC = "aaaaaaaaaaaaaaaa";
+
+    /// <summary>命令族测试的信任列表临时目录;测试结束时统一删除,不向 %TEMP% 泄漏。</summary>
+    private readonly List<string> _tempDirectories = new();
 
     private static readonly SecurityIdentifier SystemSid = new(WellKnownSidType.LocalSystemSid, null);
 
     private static readonly SecurityIdentifier AdministratorsSid = new(WellKnownSidType.BuiltinAdministratorsSid, null);
 
     private static readonly SecurityIdentifier InteractiveSid = new(WellKnownSidType.InteractiveSid, null);
+
+    public void Dispose()
+    {
+        foreach (var directory in _tempDirectories)
+        {
+            try
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // 删除失败不影响测试结论
+            }
+        }
+    }
 
     private static string NewPipeName() => $"{TrustIpcServer.PipeName}-test-{Guid.NewGuid():N}";
 
@@ -303,6 +328,335 @@ public class TrustIpcTests
             new HelperControlLine(new HelperControlMessage { Type = TrustIpcServer.AnswerMessageType, Body = JsonSerializer.SerializeToElement(new { v = 1, approved = true }) }), requestId, out _));
         Assert.Equal(TrustAnswerMatch.Invalid, TrustIpcServer.TryMatchAnswer(
             new HelperVideoFrame(new FrameHeader { FrameId = 0, CaptureTimestampTicks = 0, Flags = 0 }, [1, 2, 3]), requestId, out _));
+    }
+
+    // ---------------------------------------------------------------- 信任管理命令面(M3A-T7:同管道多路复用,客户端请求-响应)
+
+    [Fact]
+    public async Task TrustListCommand_ReturnsBothTables_AsConsistentSnapshot()
+    {
+        var pipeName = NewPipeName();
+        var (list, directory) = NewTempTrustList();
+        _tempDirectories.Add(directory);
+        var log = new CapturingLog();
+        await using var server = new TrustIpcServer(pipeName, [CurrentUserSid()], new TrustCommandProcessor(list, coordinator: null), log);
+        await using var client = await HelperPipeTestClient.ConnectAsync(pipeName, Short);
+
+        // 空列表:两表俱空,数组形状仍在
+        var empty = await RoundTripCommandAsync(client, Command(TrustIpcServer.ListCommandType));
+        Assert.Equal(TrustIpcServer.ListResultMessageType, empty.Type);
+        Assert.Equal(0, empty.Body.GetProperty("trusted").GetArrayLength());
+        Assert.Equal(0, empty.Body.GetProperty("denied").GetArrayLength());
+
+        // 种入受信与拒绝后再查:条目形状逐字段(fingerprint + displayName)
+        list.Trust(FingerprintA, "办公室台式机");
+        list.Deny(FingerprintB);
+        var populated = await RoundTripCommandAsync(client, Command(TrustIpcServer.ListCommandType));
+        var trusted = populated.Body.GetProperty("trusted");
+        Assert.Equal(1, trusted.GetArrayLength());
+        Assert.Equal(FingerprintA, trusted[0].GetProperty("fingerprint").GetString());
+        Assert.Equal("办公室台式机", trusted[0].GetProperty("displayName").GetString());
+        var denied = populated.Body.GetProperty("denied");
+        Assert.Equal(1, denied.GetArrayLength());
+        Assert.Equal(FingerprintB, denied[0].GetProperty("fingerprint").GetString());
+    }
+
+    [Fact]
+    public async Task RevokeCommand_MovesTrustedToDenied_RepliesOk_AuditsWithOperatorSid()
+    {
+        var pipeName = NewPipeName();
+        var (list, directory) = NewTempTrustList();
+        _tempDirectories.Add(directory);
+        list.Trust(FingerprintA, "pc");
+        var log = new CapturingLog();
+        await using var server = new TrustIpcServer(pipeName, [CurrentUserSid()], new TrustCommandProcessor(list, coordinator: null), log);
+        await using var client = await HelperPipeTestClient.ConnectAsync(pipeName, Short);
+
+        var reply = await RoundTripCommandAsync(client, Command(TrustIpcServer.RevokeCommandType, FingerprintA));
+
+        Assert.Equal(TrustIpcServer.OkReplyType, reply.Type);
+        Assert.Equal(TrustState.Denied, new TrustList(list.FilePath).Classify(FingerprintA)); // trusted → denied,落盘
+        using var self = WindowsIdentity.GetCurrent();
+        Assert.Contains(log.Warnings, line => // 审计:撤销 + 操作者 SID(公开标识)
+            line.Contains("撤销", StringComparison.Ordinal)
+            && line.Contains(FingerprintA, StringComparison.Ordinal)
+            && line.Contains(self.User!.Value, StringComparison.Ordinal));
+
+        var again = await RoundTripCommandAsync(client, Command(TrustIpcServer.RevokeCommandType, FingerprintA));
+        Assert.Equal(TrustIpcServer.OkReplyType, again.Type); // 已在拒绝表:幂等 ok(与 TrustList.Deny 同语义)
+    }
+
+    [Fact]
+    public async Task RevokeCommand_UnknownFingerprint_RepliesError_NoStateChange()
+    {
+        var pipeName = NewPipeName();
+        var (list, directory) = NewTempTrustList();
+        _tempDirectories.Add(directory);
+        list.Trust(FingerprintA, "pc");
+        await using var server = new TrustIpcServer(pipeName, [CurrentUserSid()], new TrustCommandProcessor(list, coordinator: null), new CapturingLog());
+        await using var client = await HelperPipeTestClient.ConnectAsync(pipeName, Short);
+
+        var reply = await RoundTripCommandAsync(client, Command(TrustIpcServer.RevokeCommandType, FingerprintC));
+
+        Assert.Equal(TrustIpcServer.ErrorReplyType, reply.Type);
+        Assert.Contains("指纹", reply.Body.GetProperty("message").GetString(), StringComparison.Ordinal);
+        Assert.Equal(TrustState.Trusted, list.Classify(FingerprintA)); // 不牵连其他条目
+        Assert.Equal(TrustState.Unknown, list.Classify(FingerprintC)); // 未知指纹不被撤销动作创建
+    }
+
+    [Fact]
+    public async Task UndenyCommand_RemovesDenial_RepliesOk_ThenErrorsWhenNotDenied()
+    {
+        var pipeName = NewPipeName();
+        var (list, directory) = NewTempTrustList();
+        _tempDirectories.Add(directory);
+        list.Deny(FingerprintA);
+        await using var server = new TrustIpcServer(pipeName, [CurrentUserSid()], new TrustCommandProcessor(list, coordinator: null), new CapturingLog());
+        await using var client = await HelperPipeTestClient.ConnectAsync(pipeName, Short);
+
+        var reply = await RoundTripCommandAsync(client, Command(TrustIpcServer.UndenyCommandType, FingerprintA));
+        Assert.Equal(TrustIpcServer.OkReplyType, reply.Type);
+        Assert.Equal(TrustState.Unknown, new TrustList(list.FilePath).Classify(FingerprintA)); // denied 移除 → unknown,落盘
+
+        var again = await RoundTripCommandAsync(client, Command(TrustIpcServer.UndenyCommandType, FingerprintA));
+        Assert.Equal(TrustIpcServer.ErrorReplyType, again.Type); // 已不在拒绝表:错误应答(与 Undeny 的 ArgumentException 同口径)
+        Assert.Contains("拒绝表", again.Body.GetProperty("message").GetString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RenameCommand_UpdatesDisplayName_RepliesOk_UnknownOrBlankRepliesError()
+    {
+        var pipeName = NewPipeName();
+        var (list, directory) = NewTempTrustList();
+        _tempDirectories.Add(directory);
+        list.Trust(FingerprintA, "pc");
+        await using var server = new TrustIpcServer(pipeName, [CurrentUserSid()], new TrustCommandProcessor(list, coordinator: null), new CapturingLog());
+        await using var client = await HelperPipeTestClient.ConnectAsync(pipeName, Short);
+
+        var renamed = await RoundTripCommandAsync(client, Command(TrustIpcServer.RenameCommandType, FingerprintA, displayName: "办公室-PC"));
+        Assert.Equal(TrustIpcServer.OkReplyType, renamed.Type);
+        Assert.Equal("办公室-PC", Assert.Single(new TrustList(list.FilePath).Trusted).DisplayName); // 落盘
+
+        var blank = await RoundTripCommandAsync(client, Command(TrustIpcServer.RenameCommandType, FingerprintA, displayName: "   "));
+        Assert.Equal(TrustIpcServer.ErrorReplyType, blank.Type); // 空白显示名
+
+        var unknown = await RoundTripCommandAsync(client, Command(TrustIpcServer.RenameCommandType, FingerprintC, displayName: "别的设备"));
+        Assert.Equal(TrustIpcServer.ErrorReplyType, unknown.Type); // 未知指纹:改名绝不创建受信
+        Assert.Equal("办公室-PC", Assert.Single(new TrustList(list.FilePath).Trusted).DisplayName);
+    }
+
+    [Fact]
+    public async Task InvalidFingerprintFormat_RepliesError_OnEveryFingerprintCommand()
+    {
+        var pipeName = NewPipeName();
+        var (list, directory) = NewTempTrustList();
+        _tempDirectories.Add(directory);
+        list.Trust(FingerprintA, "pc");
+        await using var server = new TrustIpcServer(pipeName, [CurrentUserSid()], new TrustCommandProcessor(list, coordinator: null), new CapturingLog());
+        await using var client = await HelperPipeTestClient.ConnectAsync(pipeName, Short);
+
+        const string malformed = "zzzzzzzzzzzzzzzz";
+        foreach (var command in new[]
+                 {
+                     Command(TrustIpcServer.RevokeCommandType, malformed),
+                     Command(TrustIpcServer.UndenyCommandType, malformed),
+                     Command(TrustIpcServer.RenameCommandType, malformed, displayName: "pc"),
+                 })
+        {
+            var reply = await RoundTripCommandAsync(client, command);
+            Assert.Equal(TrustIpcServer.ErrorReplyType, reply.Type);
+            Assert.Contains("十六进制", reply.Body.GetProperty("message").GetString(), StringComparison.Ordinal);
+        }
+
+        Assert.Equal("pc", Assert.Single(list.Trusted).DisplayName); // 非法入参不改变任何状态
+    }
+
+    [Fact]
+    public async Task MultipleCommands_SequentiallyOnOneConnection_EachGetsItsReply()
+    {
+        var pipeName = NewPipeName();
+        var (list, directory) = NewTempTrustList();
+        _tempDirectories.Add(directory);
+        list.Trust(FingerprintA, "pc");
+        await using var server = new TrustIpcServer(pipeName, [CurrentUserSid()], new TrustCommandProcessor(list, coordinator: null), new CapturingLog());
+        await using var client = await HelperPipeTestClient.ConnectAsync(pipeName, Short);
+
+        Assert.Equal(TrustIpcServer.ListResultMessageType,
+            (await RoundTripCommandAsync(client, Command(TrustIpcServer.ListCommandType))).Type);
+        Assert.Equal(TrustIpcServer.OkReplyType,
+            (await RoundTripCommandAsync(client, Command(TrustIpcServer.RenameCommandType, FingerprintA, displayName: "改名后"))).Type);
+        Assert.Equal(TrustIpcServer.OkReplyType,
+            (await RoundTripCommandAsync(client, Command(TrustIpcServer.RevokeCommandType, FingerprintA))).Type);
+
+        var listing = await RoundTripCommandAsync(client, Command(TrustIpcServer.ListCommandType));
+        Assert.Equal(0, listing.Body.GetProperty("trusted").GetArrayLength()); // 撤销已生效
+        Assert.Equal(1, listing.Body.GetProperty("denied").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task MalformedCommandFrames_TerminateConnection_FailClosed_ServerKeepsServing()
+    {
+        var pipeName = NewPipeName();
+        var (list, directory) = NewTempTrustList();
+        _tempDirectories.Add(directory);
+        await using var server = new TrustIpcServer(pipeName, [CurrentUserSid()], new TrustCommandProcessor(list, coordinator: null), new CapturingLog());
+
+        // 未知命令类型:协议违例,连接终止(fail-closed)
+        await using (var client = await HelperPipeTestClient.ConnectAsync(pipeName, Short))
+        {
+            await client.WriteControlAsync(Command("别的命令"), CancellationToken.None);
+            await Assert.ThrowsAnyAsync<Exception>(() => client.ReadAsync(CancellationToken.None).WaitAsync(Short));
+        }
+
+        // 非 JSON 行(协议层违例)同样终止
+        await using (var client = await HelperPipeTestClient.ConnectAsync(pipeName, Short))
+        {
+            await client.WriteRawAsync(Encoding.UTF8.GetBytes("这不是 JSON\n"), CancellationToken.None);
+            await Assert.ThrowsAnyAsync<Exception>(() => client.ReadAsync(CancellationToken.None).WaitAsync(Short));
+        }
+
+        // 帧消息(信任命令连接上不允许)同样终止
+        await using (var client = await HelperPipeTestClient.ConnectAsync(pipeName, Short))
+        {
+            await client.WriteFrameAsync(
+                new FrameHeader { FrameId = 0, CaptureTimestampTicks = 0, Flags = 0 }, new byte[] { 1, 2, 3 }, CancellationToken.None);
+            await Assert.ThrowsAnyAsync<Exception>(() => client.ReadAsync(CancellationToken.None).WaitAsync(Short));
+        }
+
+        // 服务端持续服务:新客户端的命令照常应答
+        await using var survivor = await HelperPipeTestClient.ConnectAsync(pipeName, Short);
+        var reply = await RoundTripCommandAsync(survivor, Command(TrustIpcServer.ListCommandType));
+        Assert.Equal(TrustIpcServer.ListResultMessageType, reply.Type);
+        Assert.Equal(0, server.RejectedClientCount); // 终止的是协议违例,不是身份核验拒绝
+    }
+
+    [Fact]
+    public async Task CommandWithoutExecutor_RepliesError_ConfigurationVisible()
+    {
+        var pipeName = NewPipeName();
+        await using var server = new TrustIpcServer(pipeName, [CurrentUserSid()], new CapturingLog()); // 未接线命令执行件
+        await using var client = await HelperPipeTestClient.ConnectAsync(pipeName, Short);
+
+        var reply = await RoundTripCommandAsync(client, Command(TrustIpcServer.ListCommandType));
+
+        Assert.Equal(TrustIpcServer.ErrorReplyType, reply.Type);
+        Assert.Contains("配置", reply.Body.GetProperty("message").GetString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CommandsAreServedWhileNoPromptPending_AndPromptAttachStillParks()
+    {
+        // 多路复用的主用例:①命令客户端连上即被服务(无询问在途);②静默挂机的托盘仍被询问取用;
+        // ③命令会话与停槽托盘并存:命令照常应答,询问交付的恰是静默托盘(命令连接不入槽)。
+        // 实例上限为 2(名称常驻 + 取走/重建的下限,T6 既有口径):同一时刻至多「一条命令连接 + 一条挂机连接」,
+        // 因此命令客户端按序来,不并发占满名额。
+        var pipeName = NewPipeName();
+        var (list, directory) = NewTempTrustList();
+        _tempDirectories.Add(directory);
+        await using var server = new TrustIpcServer(pipeName, [CurrentUserSid()], new TrustCommandProcessor(list, coordinator: null), new CapturingLog());
+
+        // ① 命令客户端:连上 → 发 trust-list → 得应答;用毕即断(询问连接同款,让出名额)
+        await using (var commandClient = await HelperPipeTestClient.ConnectAsync(pipeName, Short))
+        {
+            var first = await RoundTripCommandAsync(commandClient, Command(TrustIpcServer.ListCommandType));
+            Assert.Equal(TrustIpcServer.ListResultMessageType, first.Type);
+        }
+
+        // ② 询问在途 + 静默托盘连上(不发任何首帧:询问挂机的协议形态)
+        var waiting = server.WaitForClientAsync(Short, CancellationToken.None);
+        await using var tray = await HelperPipeTestClient.ConnectAsync(pipeName, Short);
+        await Task.Delay(450); // 首帧嗅探窗(250ms)自然流逝:托盘被当作询问挂机连接停槽(负空间等待,带上限的断言在后面)
+
+        // ③ 命令会话与停槽托盘并存:命令客户端在托盘停槽期间照常被服务(命令连接不入槽,不挤掉托盘)
+        await using var secondCommand = await HelperPipeTestClient.ConnectAsync(pipeName, Short);
+        var second = await RoundTripCommandAsync(secondCommand, Command(TrustIpcServer.ListCommandType));
+        Assert.Equal(TrustIpcServer.ListResultMessageType, second.Type);
+
+        // ④ 询问取用的恰是静默托盘:询问送达 → 应答裁决(T6 语义原样)
+        await using var connection = await Within(waiting);
+        await connection.WriteControlAsync(
+            TrustIpcServer.CreateRequestMessage(FingerprintA, "设备-01234567", 60, "7c9e6679-7425-40de-944b-e07fc1f90ae7"),
+            CancellationToken.None);
+        var request = Assert.IsType<HelperControlLine>(await tray.ReadAsync(CancellationToken.None).WaitAsync(Short));
+        Assert.Equal(TrustIpcServer.RequestMessageType, request.Message.Type);
+        await tray.WriteControlAsync(AnswerLine("7c9e6679-7425-40de-944b-e07fc1f90ae7", approved: true).Message, CancellationToken.None);
+        var answer = await connection.ReadAsync(CancellationToken.None).WaitAsync(Short);
+        Assert.Equal(TrustAnswerMatch.Answer, TrustIpcServer.TryMatchAnswer(answer, "7c9e6679-7425-40de-944b-e07fc1f90ae7", out var approved));
+        Assert.True(approved);
+
+        // ⑤ 命令会话在询问交付后仍然活着:请求-响应循环不受询问路径影响
+        var third = await RoundTripCommandAsync(secondCommand, Command(TrustIpcServer.ListCommandType));
+        Assert.Equal(TrustIpcServer.ListResultMessageType, third.Type);
+        Assert.Equal(0, server.RejectedClientCount);
+    }
+
+    [Fact]
+    public async Task CommandsRaceConcurrentTrustMutations_NoDeadlock_RepliesStayConsistent()
+    {
+        // (d):命令与协调器线程的 TrustList 并发(Classify/Trust/Deny 模拟)——无死锁、每份 trust-list-result 两表互斥
+        var pipeName = NewPipeName();
+        var (list, directory) = NewTempTrustList();
+        _tempDirectories.Add(directory);
+        list.Trust(FingerprintA, "pc");
+        list.Deny(FingerprintB);
+        await using var server = new TrustIpcServer(pipeName, [CurrentUserSid()], new TrustCommandProcessor(list, coordinator: null), new CapturingLog());
+        await using var client = await HelperPipeTestClient.ConnectAsync(pipeName, Short);
+
+        using var stop = new CancellationTokenSource(Short);
+        var churn = Task.Run(() =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                list.Trust(FingerprintC, "churn"); // 与协调器同型的并发变更(Classify 走同一把锁)
+                list.Deny(FingerprintC);
+                _ = list.Classify(FingerprintA);
+                _ = list.Classify(FingerprintC);
+            }
+        });
+
+        var snapshots = 0;
+        try
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                var reply = await RoundTripCommandAsync(client, Command(TrustIpcServer.ListCommandType)).WaitAsync(Short);
+                Assert.Equal(TrustIpcServer.ListResultMessageType, reply.Type);
+                var trusted = reply.Body.GetProperty("trusted").EnumerateArray().Select(entry => entry.GetProperty("fingerprint").GetString()).ToArray();
+                var denied = reply.Body.GetProperty("denied").EnumerateArray().Select(entry => entry.GetProperty("fingerprint").GetString()).ToArray();
+                Assert.Empty(trusted.Intersect(denied)); // 快照一致:无「半次迁移」的撕裂视图
+                Assert.All(trusted.Concat(denied), fingerprint => Assert.Matches("^[0-9a-f]{16}$", fingerprint!));
+                snapshots++;
+            }
+        }
+        finally
+        {
+            await churn.WaitAsync(Short); // 并发变更任务干净收尾(无死锁的另一半)
+        }
+
+        Assert.True(snapshots > 0, "并发窗口内至少应完成一次命令往返。");
+    }
+
+    private static (TrustList List, string Directory) NewTempTrustList()
+    {
+        var directory = Directory.CreateTempSubdirectory("qingniao-trustcmd-test-").FullName;
+        return (new TrustList(Path.Combine(directory, "trust-list.json")), directory);
+    }
+
+    private static HelperControlMessage Command(string type, string? fingerprint = null, string? displayName = null)
+    {
+        var fields = new Dictionary<string, object?>();
+        if (fingerprint is not null)
+            fields["fingerprint"] = fingerprint;
+        if (displayName is not null)
+            fields["displayName"] = displayName;
+        return new HelperControlMessage { Type = type, Body = JsonSerializer.SerializeToElement(fields) };
+    }
+
+    private static async Task<HelperControlMessage> RoundTripCommandAsync(HelperPipeTestClient client, HelperControlMessage command)
+    {
+        await client.WriteControlAsync(command, CancellationToken.None);
+        var line = Assert.IsType<HelperControlLine>(await client.ReadAsync(CancellationToken.None).WaitAsync(Short));
+        return line.Message;
     }
 
     private static HelperControlLine AnswerLine(string requestId, bool approved) => new(new HelperControlMessage

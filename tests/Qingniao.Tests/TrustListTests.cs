@@ -194,6 +194,157 @@ public class TrustListTests : IDisposable
         Assert.Equal(FingerprintA, Assert.Single(list.Denied).Fingerprint);
     }
 
+    // ---------------------------------------------------------------- 解除拉黑与改名(M3A-T7 命令面的表语义)
+
+    [Fact]
+    public void Undeny_RemovesFromDenied_ClassifyUnknown_AndSurvivesReload()
+    {
+        var path = FilePathIn(CreateTempDir());
+        var list = new TrustList(path);
+        list.Deny(FingerprintA);
+        list.Trust(FingerprintB, "laptop"); // 另一台不受牵连
+
+        list.Undeny(FingerprintA);
+
+        Assert.Equal(TrustState.Unknown, list.Classify(FingerprintA)); // 移出拒绝 → 未知(再连须重新询问)
+        Assert.Empty(list.Denied);
+        Assert.Equal(TrustState.Trusted, list.Classify(FingerprintB));
+
+        var reloaded = new TrustList(path); // 落盘往返
+        Assert.Equal(TrustState.Unknown, reloaded.Classify(FingerprintA));
+        Assert.Empty(reloaded.Denied);
+        Assert.Equal(TrustState.Trusted, reloaded.Classify(FingerprintB));
+    }
+
+    [Fact]
+    public void Undeny_FingerprintNotInDenied_ThrowsArgumentException_StateUnchanged()
+    {
+        var path = FilePathIn(CreateTempDir());
+        var list = new TrustList(path);
+
+        Assert.ThrowsAny<ArgumentException>(() => list.Undeny(FingerprintA)); // 从未见过:不适用
+        Assert.ThrowsAny<ArgumentException>(() => list.Undeny(FingerprintA)); // 失败可重复,状态不变
+        Assert.False(File.Exists(path)); // 只有失败的解除:不落盘
+
+        list.Trust(FingerprintA, "pc");
+        Assert.ThrowsAny<ArgumentException>(() => list.Undeny(FingerprintA)); // 只受信、未拉黑:同样不适用
+
+        list.Deny(FingerprintB);
+        Assert.ThrowsAny<ArgumentException>(() => list.Undeny(FingerprintA));
+
+        Assert.Equal(TrustState.Trusted, list.Classify(FingerprintA)); // 误解除不牵连受信表
+        Assert.Equal(FingerprintB, Assert.Single(list.Denied).Fingerprint);
+    }
+
+    [Fact]
+    public void Rename_UpdatesTrustedDisplayName_PreservesRecordedAt_AndSurvivesReload()
+    {
+        var path = FilePathIn(CreateTempDir());
+        var list = new TrustList(path);
+        list.Trust(FingerprintA, "pc");
+        var recordedAt = Assert.Single(list.Trusted).RecordedAt;
+
+        list.Rename(FingerprintA, "办公室-PC");
+
+        var entry = Assert.Single(list.Trusted);
+        Assert.Equal("办公室-PC", entry.DisplayName);
+        Assert.Equal(recordedAt, entry.RecordedAt); // 改名不是新的信任决定:记录时刻不刷新
+        Assert.Equal("办公室-PC", Assert.Single(new TrustList(path).Trusted).DisplayName); // 落盘往返
+    }
+
+    [Fact]
+    public void Rename_SameName_IsIdempotent_AndDoesNotRewriteFile()
+    {
+        var path = FilePathIn(CreateTempDir());
+        var list = new TrustList(path);
+        list.Trust(FingerprintA, "pc");
+        var firstWrite = File.ReadAllBytes(path);
+
+        list.Rename(FingerprintA, "pc");
+
+        Assert.Equal("pc", Assert.Single(list.Trusted).DisplayName);
+        Assert.Equal(firstWrite, File.ReadAllBytes(path)); // 无变化不重写
+    }
+
+    [Fact]
+    public void Rename_NotTrusted_ThrowsArgumentException_NoEntryCreated()
+    {
+        var path = FilePathIn(CreateTempDir());
+        var list = new TrustList(path);
+
+        Assert.ThrowsAny<ArgumentException>(() => list.Rename(FingerprintA, "新名字"));
+        Assert.Empty(list.Trusted);      // 绝不借改名创建受信
+        Assert.False(File.Exists(path)); // 失败不落盘
+
+        list.Deny(FingerprintA);
+        Assert.ThrowsAny<ArgumentException>(() => list.Rename(FingerprintA, "新名字")); // 拒绝设备也不适用
+        Assert.Equal(string.Empty, Assert.Single(list.Denied).DisplayName);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void Rename_NullOrBlankDisplayName_ThrowsArgumentException(string? displayName)
+    {
+        var list = new TrustList(FilePathIn(CreateTempDir()));
+        list.Trust(FingerprintA, "pc");
+
+        Assert.ThrowsAny<ArgumentException>(() => list.Rename(FingerprintA, displayName!)); // null → ArgumentNullException,空白 → ArgumentException
+
+        Assert.Equal("pc", Assert.Single(list.Trusted).DisplayName); // 原名不受影响
+    }
+
+    [Fact]
+    public void Snapshot_ReturnsConsistentPair_MatchingTableProperties()
+    {
+        var list = new TrustList(FilePathIn(CreateTempDir()));
+        list.Trust(FingerprintA, "pc");
+        list.Deny(FingerprintB);
+
+        var (trusted, denied) = list.Snapshot();
+
+        Assert.Equal(list.Trusted, trusted);
+        Assert.Equal(list.Denied, denied);
+        Assert.DoesNotContain( // 两表互斥:任何指纹不得同时出现在受信与拒绝(命令面 trust-list 的视图不变量)
+            trusted.Select(entry => entry.Fingerprint),
+            fingerprint => denied.Any(entry => entry.Fingerprint == fingerprint));
+    }
+
+    [Fact]
+    public async Task ConcurrentMutations_SnapshotIsAlwaysDisjoint()
+    {
+        var list = new TrustList(FilePathIn(CreateTempDir()));
+        var fingerprints = Enumerable.Range(0, 8).Select(index => index.ToString("x16")).ToArray();
+        var tornSnapshots = 0;
+
+        var mutations = Task.Run(() =>
+        {
+            for (var round = 0; round < 200; round++)
+            {
+                foreach (var fingerprint in fingerprints)
+                {
+                    if (round % 2 == 0)
+                        list.Trust(fingerprint, "pc");
+                    else
+                        list.Deny(fingerprint); // Trust↔Deny 迁移进行中:Snapshot 不得看到「半次迁移」
+                }
+            }
+        });
+
+        while (!mutations.IsCompleted)
+        {
+            var (trusted, denied) = list.Snapshot();
+            if (trusted.Select(entry => entry.Fingerprint).Intersect(denied.Select(entry => entry.Fingerprint)).Any())
+                tornSnapshots++;
+            await Task.Delay(1); // 让出线程:并发变更得以推进
+        }
+
+        await mutations;
+        Assert.Equal(0, tornSnapshots);
+        Assert.All(fingerprints, fingerprint => Assert.Equal(TrustState.Denied, list.Classify(fingerprint))); // 末轮全 Deny
+    }
+
     // ---------------------------------------------------------------- 手改兼容
 
     [Fact]
@@ -324,6 +475,8 @@ public class TrustListTests : IDisposable
         Assert.ThrowsAny<ArgumentException>(() => list.Classify(fingerprint!));
         Assert.ThrowsAny<ArgumentException>(() => list.Trust(fingerprint!, "pc"));
         Assert.ThrowsAny<ArgumentException>(() => list.Deny(fingerprint!));
+        Assert.ThrowsAny<ArgumentException>(() => list.Undeny(fingerprint!));
+        Assert.ThrowsAny<ArgumentException>(() => list.Rename(fingerprint!, "pc"));
     }
 
     [Theory]

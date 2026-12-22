@@ -25,16 +25,23 @@ internal sealed class CoordinatorHarness : IAsyncDisposable
 
     private readonly SessionCoordinator _coordinator;
 
-    private CoordinatorHarness(ISessionAcceptor acceptor, SessionCoordinator coordinator, string trustListPath)
+    private CoordinatorHarness(ISessionAcceptor acceptor, SessionCoordinator coordinator, TrustList trustList, string trustListPath)
     {
         _acceptor = acceptor;
         _coordinator = coordinator;
+        _trustList = trustList;
         TrustListPath = trustListPath;
         coordinator.StateChanged += (_, args) => _transitions.Writer.TryWrite(args.Current);
         RunTask = coordinator.RunAsync(_stop.Token);
     }
 
     public string TrustListPath { get; }
+
+    private readonly TrustList _trustList;
+
+    /// <summary>协调器正在使用的信任列表实例(M3A-T7 起,撤销等带外变更须经它进行——文件是持久层,不是共享总线,
+    /// 另建实例改文件不会反映到协调器的内存状态)。</summary>
+    public TrustList TrustList => _trustList;
 
     /// <summary>协调器的接受循环:正常在取消后完成;监听失败等致命故障以异常结束。</summary>
     public Task RunTask { get; }
@@ -85,7 +92,7 @@ internal sealed class CoordinatorHarness : IAsyncDisposable
                 helperLauncher,
                 log),
             log);
-        return new CoordinatorHarness(resolvedAcceptor, coordinator, trustListPath)
+        return new CoordinatorHarness(resolvedAcceptor, coordinator, trustList, trustListPath)
         {
             Log = log,
             Prompt = prompt,

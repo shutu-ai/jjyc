@@ -203,6 +203,11 @@ await using var coordinator = new SessionCoordinator(
         log),
     log);
 
+// M3A-T7:信任管理命令面接线——同一条 qingniao-tray-control 管道多路复用(询问为服务端主动推,命令为托盘请求-响应)。
+// 授权口径(审批修订):管道允许主体(本机交互登录用户)即可管理,与控制台 Y/N 同级信任;逐命令审计落日志(操作者 SID)。
+// revoke 语义完整化(R4):TrustList.Deny 且经协调器按指纹终止活动会话。
+trustIpc.AttachCommandExecutor(new TrustCommandProcessor(trustList, coordinator));
+
 // M2-T10:会话状态跃迁写进控制台日志——服务进程之外(端到端测试 / 操作者)观察协调器状态的唯一通道:
 // 「查看端断开后回到 Idle、可再连」由此在带外可见。跃迁本身来自 SessionCoordinator.StateChanged(T7)。
 coordinator.StateChanged += (_, change) =>

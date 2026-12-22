@@ -170,6 +170,67 @@ public sealed class TrustList
         }
     }
 
+    /// <summary>
+    /// 把设备移出拒绝表(回未知)并立即落盘(M3A-T7 <c>undeny</c> 命令的表语义):拒绝表中无该指纹时抛
+    /// <see cref="ArgumentException"/>(与 Trust / Deny 的入参口径一致),不做任何变更、不落盘;受信表不受牵连。
+    /// </summary>
+    /// <exception cref="ArgumentNullException">指纹为 null。</exception>
+    /// <exception cref="ArgumentException">指纹格式非法,或拒绝表中没有该指纹。</exception>
+    /// <exception cref="TrustListException">写盘失败(内存状态不变)。</exception>
+    public void Undeny(string fingerprint)
+    {
+        var normalized = NormalizeFingerprint(fingerprint, nameof(fingerprint));
+        lock (_gate)
+        {
+            if (_denied.All(entry => entry.Fingerprint != normalized))
+                throw new ArgumentException($"拒绝表中没有该指纹:{normalized}(无需解除拉黑)。", nameof(fingerprint));
+
+            TrustEntry[] nextDenied = [.. _denied.Where(entry => entry.Fingerprint != normalized)];
+            Save(_trusted, nextDenied);
+            _denied = nextDenied; // 落盘成功后才更新内存
+        }
+    }
+
+    /// <summary>
+    /// 改受信设备的显示名并立即落盘(M3A-T7 <c>rename</c> 命令的表语义):受信表中无该指纹时抛
+    /// <see cref="ArgumentException"/>——<b>改名绝不创建受信</b>(与 <see cref="Trust"/> 的「覆盖即信任」区分开),
+    /// 拒绝设备不适用;信任记录时刻(<see cref="TrustEntry.RecordedAt"/>)保持不变(改名不是新的信任决定)。
+    /// 显示名相同则不重写文件。
+    /// </summary>
+    /// <exception cref="ArgumentNullException">指纹或显示名为 null。</exception>
+    /// <exception cref="ArgumentException">指纹格式非法、显示名为空白,或受信表中没有该指纹。</exception>
+    /// <exception cref="TrustListException">写盘失败(内存状态不变)。</exception>
+    public void Rename(string fingerprint, string displayName)
+    {
+        var normalized = NormalizeFingerprint(fingerprint, nameof(fingerprint));
+        ArgumentNullException.ThrowIfNull(displayName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(displayName);
+        lock (_gate)
+        {
+            var index = _trusted.ToList().FindIndex(entry => entry.Fingerprint == normalized);
+            if (index < 0)
+                throw new ArgumentException($"受信表中没有该指纹:{normalized}(改名仅适用于受信设备)。", nameof(fingerprint));
+
+            if (_trusted[index].DisplayName == displayName)
+                return; // 幂等:无变化不重写
+
+            var updated = new TrustEntry(normalized, displayName, _trusted[index].RecordedAt);
+            TrustEntry[] nextTrusted = [.. _trusted.Select((entry, position) => position == index ? updated : entry)];
+            Save(nextTrusted, _denied);
+            _trusted = nextTrusted; // 落盘成功后才更新内存
+        }
+    }
+
+    /// <summary>
+    /// 受信表与拒绝表的一致性快照(M3A-T7 命令面 <c>trust-list</c> 的视图):同一把锁下取两表——Trust↔Deny 迁移
+    /// 并发进行时也绝不出现「半次迁移」的撕裂视图。返回的集合不可变,可安全在锁外遍历。
+    /// </summary>
+    public (IReadOnlyList<TrustEntry> Trusted, IReadOnlyList<TrustEntry> Denied) Snapshot()
+    {
+        lock (_gate)
+            return (_trusted, _denied);
+    }
+
     /// <summary>校验并归一化节点指纹:去首尾空白,须为 16 个十六进制字符,返回小写。</summary>
     internal static string NormalizeFingerprint(string fingerprint, string parameterName)
     {

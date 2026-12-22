@@ -126,6 +126,9 @@ public sealed class SessionCoordinator : IAsyncDisposable
     private readonly List<Task> _handlers = [];
     private readonly object _deniedBackoffGate = new();
     private readonly Dictionary<string, DateTimeOffset> _deniedBackoffUntil = new(StringComparer.Ordinal);
+    /// <summary>活动会话的查看端连接(<see cref="DisconnectFingerprintAsync"/> 按指纹终止会话用,R4):占用单会话闸期间非 null。</summary>
+    private readonly object _activeGate = new();
+    private ISessionConnection? _activeViewer;
     private int _state = (int)SessionState.Idle;
     private string? _occupant;
     private int _runStarted;
@@ -222,6 +225,38 @@ public sealed class SessionCoordinator : IAsyncDisposable
         await WaitForHandlersAsync();
     }
 
+    /// <summary>
+    /// 按指纹断开其会话(M3A-T7 审批修订 R4:撤销信任的「会话终止」半):该指纹当前占用单会话闸
+    /// (<c>Authenticating</c> 或 <c>Active</c>)时,释放其查看端连接——泵把连接失败转成「查看端断开」的结束信号,
+    /// 会话沿<b>既有关停次序</b>收尾(助手收 <c>SessionEnded{{viewerDisconnected}}</c> 后被回收、状态回 Idle),
+    /// 不引入新的终止路径。没有该指纹的活动会话时原样返回 false(撤销本就允许没有活动会话)。
+    /// </summary>
+    /// <returns>是否确有该指纹的会话被终止(供审计「撤销+会话终止」)。</returns>
+    /// <exception cref="ArgumentException">指纹格式非法。</exception>
+    public async Task<bool> DisconnectFingerprintAsync(string fingerprint)
+    {
+        var normalized = TrustList.NormalizeFingerprint(fingerprint, nameof(fingerprint));
+        ISessionConnection? viewer;
+        lock (_activeGate)
+        {
+            if (_occupant != normalized || _activeViewer is null)
+                return false;
+            viewer = _activeViewer;
+        }
+
+        try
+        {
+            await viewer.DisposeAsync(); // 不持 _activeGate 等待:释放竞态下会话自会收尾,双重释放幂等
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            // 终止发起失败:会话仍由其自身路径收尾(泵失败 / 服务停止),如实留痕,不吞掉撤销已落盘的事实
+            _log.Error($"[session] 按指纹断开会话的终止发起失败(指纹 {normalized}),会话将由既有路径收尾。", exception);
+        }
+
+        return true;
+    }
+
     // ---------------------------------------------------------------- 单条连接
 
     private async Task HandleConnectionAsync(ISessionConnection session, CancellationToken cancellationToken)
@@ -242,12 +277,23 @@ public sealed class SessionCoordinator : IAsyncDisposable
                 return;
             }
 
+            lock (_activeGate)
+            {
+                _activeViewer = session; // 撤销信任的会话终止半(R4)据 _occupant + 本字段定位要终止的连接
+            }
+
             try
             {
                 await RunSessionAsync(session, fingerprint, cancellationToken);
             }
             finally
             {
+                lock (_activeGate)
+                {
+                    if (ReferenceEquals(_activeViewer, session))
+                        _activeViewer = null;
+                }
+
                 Release(fingerprint);
             }
         }

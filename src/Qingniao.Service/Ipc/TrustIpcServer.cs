@@ -54,6 +54,16 @@ public enum TrustAnswerMatch
 /// <para><b>消息协议</b>:JSON 行(与 <see cref="HelperPipeCodec"/> 的控制行同构信封,type 首位为既有线上约定):
 /// 询问 <c>{"type":"trust-request","v":1,"requestId":"&lt;guid&gt;","fingerprint":"…","proposedName":"…","timeoutSeconds":60}</c>,
 /// 应答 <c>{"type":"trust-answer","v":1,"requestId":"…","approved":true|false}</c>。</para>
+/// <para><b>命令面多路复用</b>(M3A-T7):同一条管道承载两类流量,分辨机制 = <b>首帧意图嗅探</b>——常驻接受循环在
+/// 核验后、停槽前先补位下一个监听实例(嗅探窗内名字仍常驻,不留可趁空窗),再以 <see cref="AttachIntentWindow"/> 嗅探
+/// 首帧:命令客户端(trust-list / revoke / undeny / rename,客户端请求-响应)须在连接后<b>立即</b>发出首条命令,连接随即
+/// 进入命令会话(<see cref="TrustCommandSession"/>:读一条命令 → 逐命令审计 → 执行 → 应答一条;不入槽、不参与询问交付);
+/// 窗内静默的连接按<b>询问挂机</b>处置(照 T6 停槽,取用后由询问方独占读取——挂机连接没有服务端读者,交付与读取无竞争,
+/// 挂机连接的交付至多顺延一个嗅探窗,远小于 attach 窗口)。嗅探以取消收场:连接是全新编解码器,取消发生在首个字节之前,
+/// 管道与编解码器状态干净,后续读取不受影响。窗内送来的<b>非命令帧</b>(帧消息 / 未知类型 / 串线应答)按协议违例
+/// fail-closed 终止——询问挂机连接绝不先开口,先开口的不是命令客户端就是冒名者(与 T6「形状非法按协议违例处置」同一口径)。
+/// <b>授权口径</b>(审批修订):命令主体 = 管道允许的本机交互登录用户(连接时 SID 核验 + 首帧模拟复核),与控制台
+/// Y/N 同级信任;每命令逐条审计(命令、指纹、结局、操作者 SID 与 pid),撤销记「撤销+会话终止」(R4)。</para>
 /// <para>隐私:日志只含设备指纹、进程 PID、用户 SID、管道名这类公开标识,不含任何屏幕内容与密钥材料。</para>
 /// </summary>
 [SupportedOSPlatform("windows")]
@@ -68,11 +78,31 @@ public sealed class TrustIpcServer : IAsyncDisposable
     /// <summary>应答消息类型(托盘 → 服务)。</summary>
     public const string AnswerMessageType = "trust-answer";
 
+    /// <summary>命令消息类型(托盘 → 服务,客户端请求-响应;M3A-T7):连接后立即发首条命令,同一连接可连续多条。</summary>
+    public const string ListCommandType = "trust-list";
+
+    public const string RevokeCommandType = "revoke";
+
+    public const string UndenyCommandType = "undeny";
+
+    public const string RenameCommandType = "rename";
+
+    /// <summary>命令应答消息类型(服务 → 托盘;M3A-T7):trust-list 成功以 trust-list-result 应答,其余成功以 ok 应答,失败一律 error。</summary>
+    public const string ListResultMessageType = "trust-list-result";
+
+    public const string OkReplyType = "ok";
+
+    public const string ErrorReplyType = "error";
+
     /// <summary>信任询问管道协议版本。</summary>
     public const int ProtocolVersion = 1;
 
     /// <summary>监听实例故障后的重建退避(防热循环;真实故障罕见)。</summary>
     private static readonly TimeSpan RebuildBackoff = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>首帧意图嗅探窗(M3A-T7):命令客户端须在连接后立即发出首条命令;窗内静默的连接按询问挂机处置。
+    /// 250 毫秒远小于 attach 窗口(默认 2 秒)——挂机连接的交付至多顺延一个嗅探窗,不触托盘的重连节奏(T10 契约)。</summary>
+    private static readonly TimeSpan AttachIntentWindow = TimeSpan.FromMilliseconds(250);
 
     /// <summary>管道 DACL 主体(恒定):SYSTEM、Administrators 与 Interactive(任意交互登录会话)。应答主体由连接时核验收紧。</summary>
     private static readonly IReadOnlyList<SecurityIdentifier> PipeDaclSids =
@@ -94,11 +124,17 @@ public sealed class TrustIpcServer : IAsyncDisposable
     /// <summary>测试注入的固定应答主体集合(跳过解析与变更日志);生产为 null。</summary>
     private readonly IReadOnlyList<SecurityIdentifier>? _fixedAllowedAnswererSids;
 
+    /// <summary>信任管理命令的执行缝(命令面语义;M3A-T7)。null = 未接线:命令一律 error 应答。</summary>
+    private volatile ITrustCommandExecutor? _commands;
+
     /// <summary>服务端生命周期令牌:释放时取消常驻接受循环与在途等待(只 Cancel 不 Dispose——在途任务可能仍持有其令牌)。</summary>
     private readonly CancellationTokenSource _lifetime = new();
 
     /// <summary>已通过核验、等待询问方取用的托盘连接(容量 1,最新者胜;常驻接受循环是唯一生产者)。</summary>
     private readonly Channel<HelperConnection> _ready = Channel.CreateBounded<HelperConnection>(1);
+
+    /// <summary>在途的信任命令会话(M3A-T7):释放时逐一收尾;会话完成后自摘。</summary>
+    private readonly List<Task> _commandSessions = [];
 
     /// <summary>常驻接受循环:名称常驻,提示间隙不留空窗;构造即启动,DisposeAsync 收尾。</summary>
     private readonly Task _acceptLoop;
@@ -131,12 +167,24 @@ public sealed class TrustIpcServer : IAsyncDisposable
     {
     }
 
+    /// <summary>构造并以显式的固定应答主体集合与命令执行缝运行(测试注入;M3A-T7 命令面)。</summary>
+    internal TrustIpcServer(string pipeName, IReadOnlyCollection<SecurityIdentifier> allowedAnswererSids, ITrustCommandExecutor commands, ILog log)
+        : this(pipeName, null, allowedAnswererSids, commands, log)
+    {
+    }
+
     private TrustIpcServer(string pipeName, IHelperProcessApi? processApi, IReadOnlyCollection<SecurityIdentifier>? fixedAllowedAnswererSids, ILog log)
+        : this(pipeName, processApi, fixedAllowedAnswererSids, commands: null, log)
+    {
+    }
+
+    private TrustIpcServer(string pipeName, IHelperProcessApi? processApi, IReadOnlyCollection<SecurityIdentifier>? fixedAllowedAnswererSids, ITrustCommandExecutor? commands, ILog log)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(pipeName);
         ArgumentNullException.ThrowIfNull(log);
         _pipeName = pipeName;
         _processApi = processApi;
+        _commands = commands;
         // 空的应答主体集合是合法状态(服务形态且无人登录:无人可应答,询问一律失败关闭),不抛、不阻断服务启动
         _fixedAllowedAnswererSids = fixedAllowedAnswererSids is null ? null : [.. fixedAllowedAnswererSids.DistinctBy(sid => sid.Value)];
         _log = log;
@@ -146,6 +194,14 @@ public sealed class TrustIpcServer : IAsyncDisposable
 
     /// <summary>被拒绝的客户端连接数(应答主体核验不通过,含取用复核;单调递增,观察信号)。</summary>
     public int RejectedClientCount => Volatile.Read(ref _rejectedClientCount);
+
+    /// <summary>接线信任管理命令的执行缝(构造后、首个命令到达前调用;M3A-T7,Program 组合根在协调器建成后接线)。
+    /// 未接线期间的命令一律 error 应答(消息注明未配置),不终止连接。</summary>
+    internal void AttachCommandExecutor(ITrustCommandExecutor executor)
+    {
+        ArgumentNullException.ThrowIfNull(executor);
+        _commands = executor;
+    }
 
     /// <summary>信任管道的 DACL(恒定内容;构造与常驻循环重建实例共用同一份,测试据此断言)。</summary>
     internal static PipeSecurity CreatePipeDacl() => HelperPipeSecurity.BuildPipeSecurity(PipeDaclSids);
@@ -252,12 +308,33 @@ public sealed class TrustIpcServer : IAsyncDisposable
 
         foreach (var connection in parked)
             await connection.DisposeAsync();
+
+        // 在途命令会话随 _lifetime.Cancel 收尾(读取以取消结束,连接由会话自身释放),逐一等待、限时收口
+        Task[] sessions;
+        lock (_gate)
+        {
+            sessions = [.. _commandSessions];
+        }
+
+        foreach (var session in sessions)
+        {
+            try
+            {
+                await session.WaitAsync(RebuildBackoff * 10);
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                // 收尾超时或会话异常:目标状态(连接关闭、不再应答)一致,如实留痕
+                _log.Warn($"[trust-ipc] 信任命令会话未能在时限内收尾:{exception.Message}。");
+            }
+        }
     }
 
     /// <summary>
-    /// 常驻接受循环(唯一生产者):建实例 → 等连接 → 解析应答主体 → 核验 → 交付 → 立即重建。管道名自启动到
-    /// 释放始终有活动实例注册(询问在途时交付中的连接占一个名额、重建中的失败退避不使名字注销),提示间隙
-    /// 不留空窗。任何一轮失败(实例名额暂时占满、监听故障等)都退避重试,<b>循环永不退出</b>,只以取消收场。
+    /// 常驻接受循环(唯一生产者):建实例 → 等连接 → 解析应答主体 → 核验 → <b>补位监听 + 首帧意图嗅探</b>(M3A-T7:
+    /// 命令会话 / 询问挂机分辨)→ 交付 → 立即重建。管道名自启动到释放始终有活动实例注册(询问在途时交付中的连接
+    /// 占一个名额、命令会话同理、重建中的失败退避不使名字注销),提示间隙不留空窗。任何一轮失败(实例名额暂时占满、
+    /// 监听故障等)都退避重试,<b>循环永不退出</b>,只以取消收场。
     /// </summary>
     private async Task RunAcceptLoopAsync()
     {
@@ -318,8 +395,123 @@ public sealed class TrustIpcServer : IAsyncDisposable
             var connection = new HelperConnection(pipe, identity, _pipeName);
             pipe = null; // 所有权随连接移交(交付 / 竞态自弃 / 调用方用毕释放,各自负责关闭)
             _log.Info($"[trust-ipc] 托盘客户端已连上管道 {_pipeName}(pid={identity.ProcessId},用户 {identity.UserSid.Value})");
-            await ParkAsync(connection); // 交付(容量 1,最新者胜)后随即回到循环顶端重建监听:间隙仍无空窗
+
+            // M3A-T7 命令面多路复用:先补位监听实例(嗅探窗内名字仍常驻),再嗅探首帧分辨意图(命令会话 / 询问挂机)
+            RebuildListenerQuietly();
+            var (intent, firstFrame) = await SniffAttachIntentAsync(connection);
+            if (intent == AttachIntent.Rejected)
+                continue; // 连接已就地终止:立即重建,管道名不留空窗
+            if (intent == AttachIntent.Command)
+            {
+                TrackAndRunCommandSession(connection, firstFrame!, identity);
+                continue; // 命令连接不入槽:不参与询问交付,循环顶端随即重建监听
+            }
+
+            await ParkAsync(connection); // 询问挂机(容量 1,最新者胜)后随即回到循环顶端重建监听:间隙仍无空窗
         }
+    }
+
+    /// <summary>连接的 attach 意图(首帧嗅探的结局,M3A-T7)。</summary>
+    private enum AttachIntent
+    {
+        /// <summary>窗内静默:询问挂机连接,照 T6 停槽。</summary>
+        Prompt,
+
+        /// <summary>窗内送来命令帧:进入命令会话(<paramref name="firstFrame"/> 为首条命令,不入槽)。</summary>
+        Command,
+
+        /// <summary>嗅探失败(EOF / 通道故障 / 协议违例 / 非命令首帧 / 模拟复核失败):连接已就地终止,不停槽。</summary>
+        Rejected,
+    }
+
+    /// <summary>
+    /// 首帧意图嗅探:核验后的连接上等首帧至 <see cref="AttachIntentWindow"/>。命令帧 → <see cref="AttachIntent.Command"/>;
+    /// 静默 → <see cref="AttachIntent.Prompt"/>(询问挂机,T6 原样——挂机连接绝不先开口);其余一切(帧消息、非命令类型、
+    /// EOF / 通道故障 / 协议违例 / 首帧模拟复核失败)→ <see cref="AttachIntent.Rejected">fail-closed,连接就地终止</see>
+    /// (不计入连接时核验拒绝数,与 T6 同口径)。嗅探以取消收场:连接是全新编解码器,取消发生在首个字节之前,
+    /// 管道与编解码器状态干净,后续读取不受影响。
+    /// </summary>
+    private async Task<(AttachIntent Intent, HelperControlLine? FirstFrame)> SniffAttachIntentAsync(HelperConnection connection)
+    {
+        using var window = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        window.CancelAfter(AttachIntentWindow);
+        HelperPipeMessage message;
+        try
+        {
+            message = await connection.ReadAsync(window.Token);
+        }
+        catch (OperationCanceledException) when (!_lifetime.IsCancellationRequested)
+        {
+            return (AttachIntent.Prompt, null); // 窗内静默:询问挂机连接
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            _log.Warn($"[trust-ipc] 嗅探首帧失败,连接终止:{exception.GetType().Name}:{exception.Message}(管道 {_pipeName})。");
+            await connection.DisposeAsync();
+            return (AttachIntent.Rejected, null);
+        }
+
+        if (message is not HelperControlLine line || !IsCommandFrame(line.Message))
+        {
+            // 询问挂机连接绝不先开口:先开口的不是命令客户端就是冒名者——fail-closed(与 T6 形状违例同一口径)
+            _log.Warn(
+                $"[trust-ipc] 嗅探窗内收到非命令首帧({(message is HelperControlLine stray ? stray.Message.Type : "帧消息")})," +
+                $"连接终止(管道 {_pipeName})。");
+            await connection.DisposeAsync();
+            return (AttachIntent.Rejected, null);
+        }
+
+        return (AttachIntent.Command, line);
+    }
+
+    /// <summary>该控制行是否为信任管理命令(M3A-T7 命令面四种之一)。</summary>
+    private static bool IsCommandFrame(HelperControlMessage message) =>
+        message.Type is TrustIpcServer.ListCommandType
+            or TrustIpcServer.RevokeCommandType
+            or TrustIpcServer.UndenyCommandType
+            or TrustIpcServer.RenameCommandType;
+
+    /// <summary>补位下一个监听实例(首帧嗅探前调用):嗅探窗内名字仍常驻——听端一侧的核验不留可趁空窗。
+    /// 名额占满(询问在途 / 命令会话占用)时创建失败:名字仍由那些活动实例注册,循环顶端照既有退避再建。</summary>
+    private void RebuildListenerQuietly()
+    {
+        lock (_gate)
+        {
+            if (_disposed || _listening is not null)
+                return;
+            try
+            {
+                _listening = CreateListeningPipe();
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                // 预期性(名额占满):名字由活动实例注册,不留空窗;循环顶端以既有退避重试
+            }
+        }
+    }
+
+    /// <summary>启动命令会话并登记(释放时收尾;完成后自摘)。命令会话以服务端生命周期令牌收尾。</summary>
+    private void TrackAndRunCommandSession(HelperConnection connection, HelperControlLine firstFrame, HelperClientIdentity identity)
+    {
+        _log.Info(
+            $"[trust-ipc] 命令连接进入命令会话(管道 {_pipeName},pid={identity.ProcessId},用户 {identity.UserSid.Value})。");
+        var session = new TrustCommandSession(connection, firstFrame, _commands, _log, _pipeName, _lifetime.Token).RunAsync();
+        lock (_gate)
+        {
+            _commandSessions.Add(session);
+        }
+
+        _ = session.ContinueWith(
+            finished =>
+            {
+                lock (_gate)
+                {
+                    _commandSessions.Remove(finished);
+                }
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     /// <summary>把已核验的连接放入就绪槽位。与 <see cref="DisposeAsync"/> 的排水同以 <c>_gate</c> 串行:

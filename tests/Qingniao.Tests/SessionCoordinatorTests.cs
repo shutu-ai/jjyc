@@ -110,6 +110,58 @@ public class SessionCoordinatorTests
             raised.Take(3).Select(args => (args.Previous, args.Current, args.Fingerprint)));
     }
 
+    // ---------------------------------------------------------------- 撤销信任的会话终止(M3A-T7 审批修订 R4)
+
+    [Fact]
+    public async Task RevokeTrustedFingerprint_TerminatesActiveSession_DenyPersists_ReconnectRefused()
+    {
+        await using var harness = CoordinatorHarness.Start(seed: trust => trust.Trust(FingerprintA, "pc"));
+        var viewer = harness.Connect(FingerprintA);
+        await harness.NextStateAsync(SessionState.Active);
+        var helper = await SingleHelperAsync(harness);
+        await helper.Started.Task.WaitAsync(Short);
+
+        // 撤销 = TrustList.Deny 且终止该指纹的活动会话(经生产执行件,与 IPC revoke 命令同一语义入口;
+        // 信任列表用协调器在用的同一实例——文件是持久层,不是共享总线)
+        var processor = new TrustCommandProcessor(harness.TrustList, harness.Coordinator);
+        Assert.True(await processor.RevokeAsync(FingerprintA).WaitAsync(Short));
+
+        // 活动会话终止:沿既有「查看端断开」关停次序(助手收 SessionEnded{viewerDisconnected} 后被回收),回到 Idle
+        await harness.NextStateAsync(SessionState.Idle, TimeSpan.FromSeconds(3));
+        await helper.Ended.Task.WaitAsync(Short);
+        Assert.Equal(SessionEndReasons.ViewerDisconnected, helper.EndReason); // 既有终止语义,而非悬挂
+        var process = Assert.IsType<InProcessHelperProcess>(Assert.Single(harness.HelperLauncher.Processes));
+        Assert.True(process.Stopped);
+        Assert.Equal(TrustState.Denied, harness.TrustList.Classify(FingerprintA)); // 撤销落盘(文件往返)
+        Assert.Equal(TrustState.Denied, new TrustList(harness.TrustListPath).Classify(FingerprintA));
+
+        // 撤销后新连接被拒:同指纹重连在信任闸门即断(SessionEnded{denied}),不再拉起助手
+        var reconnect = harness.Connect(FingerprintA);
+        var ended = await harness.WaitControlAsync(reconnect, SessionControlMessages.SessionEndedType);
+        Assert.Equal(SessionEndReasons.Denied, SessionControlMessages.ReadEndReason(ended));
+        await harness.NextStateAsync(SessionState.Idle);
+        Assert.Equal(1, harness.HelperLauncher.LaunchCount); // 仅撤销前的那一次
+    }
+
+    [Fact]
+    public async Task DisconnectFingerprint_NoMatchingSession_ReturnsFalse_ActiveSessionUnaffected()
+    {
+        await using var harness = CoordinatorHarness.Start(seed: trust => trust.Trust(FingerprintA, "pc"));
+        var viewer = harness.Connect(FingerprintA);
+        await harness.NextStateAsync(SessionState.Active);
+        var helper = await SingleHelperAsync(harness);
+        await helper.Started.Task.WaitAsync(Short);
+
+        Assert.False(await harness.Coordinator.DisconnectFingerprintAsync(FingerprintB).WaitAsync(Short)); // 别的指纹:无会话可断
+        Assert.Equal(SessionState.Active, harness.State); // 活动会话未受牵连
+
+        viewer.Disconnect(); // 会话照常自然结束
+        await harness.NextStateAsync(SessionState.Idle);
+        await helper.Ended.Task.WaitAsync(Short);
+
+        Assert.False(await harness.Coordinator.DisconnectFingerprintAsync(FingerprintA).WaitAsync(Short)); // 会话已不在:幂等返回 false
+    }
+
     // ---------------------------------------------------------------- 未知:TOFU 询问
 
     [Fact]
